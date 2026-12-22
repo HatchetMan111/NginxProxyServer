@@ -239,12 +239,20 @@ select_template() {
   msg_info "Aktualisiere Template-Liste (pveam update)"
   pveam update >/dev/null
 
+  local arch
+  arch=$(dpkg --print-architecture 2>/dev/null || uname -m)
+  # dpkg: amd64/arm64; uname: x86_64/aarch64
+  case "$arch" in
+    amd64|x86_64) arch="amd64" ;;
+    arm64|aarch64) arch="arm64" ;;
+  esac
+
   local tpl
   tpl=$(pveam available --section system 2>/dev/null \
-    | awk -v p="^${DEFAULT_OS}-${DEFAULT_OS_VERSION}-standard_" '$2 ~ p {print $2}' \
+    | awk -v p="^${DEFAULT_OS}-${DEFAULT_OS_VERSION}-standard_.*_${arch}\.tar" '$2 ~ p {print $2}' \
     | sort -V | tail -n1)
   [[ -n "$tpl" ]] || {
-    msg_err "Kein Template ${DEFAULT_OS}-${DEFAULT_OS_VERSION}-standard verfügbar."
+    msg_err "Kein Template ${DEFAULT_OS}-${DEFAULT_OS_VERSION}-standard für ${arch} verfügbar."
     exit 1
   }
 
