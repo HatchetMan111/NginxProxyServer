@@ -1,0 +1,661 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  Nginx Proxy Manager – Proxmox VE One-Liner Installer
+#  Repo:   https://github.com/NginxProxyManager/nginx-proxy-manager
+#  Zweck:  Erstellt einen unprivilegierten LXC-Container, installiert Docker CE
+#          + Compose, deployt NPM (jc21/nginx-proxy-manager:2.17.1) per
+#          docker-compose, erzeugt selbstsigniertes Wildcard-Zertifikat für
+#          *.home.arpa + *.IP.sslip.io, legt Proxy-Hosts für laufende
+#          LichtValley-Dienste an.
+#  Aufruf (auf dem Proxmox-Host, als root):
+#      bash nginx-proxy-manager.sh [--update] [--debug] [--non-interactive]
+#  Nicht-interaktiv (Automation):
+#      CTID=104 CPU=2 RAM=2048 DISK=8 bash nginx-proxy-manager.sh --non-interactive
+# =============================================================================
+set -Eeuo pipefail
+
+# ── Konstanten ────────────────────────────────────────────────────────────────
+APP_NAME="Nginx Proxy Manager"
+APP_SLUG="nginx-proxy-manager"
+APP_PORT=81                  # Admin-UI Port
+# shellcheck disable=SC2034  # in Update-Logik referenziert
+NPM_IMAGE="jc21/nginx-proxy-manager:2.17.1"
+REPO_URL="https://github.com/NginxProxyManager/nginx-proxy-manager"
+NPM_DIR="/opt/nginx-proxy-manager"
+# shellcheck disable=SC2034  # für Erweiterbarkeit
+SERVICE_NAME="nginx-proxy-manager"
+HEALTH_PATH="/"              # NPM Admin-UI liefert 200 auf /
+
+# ── Defaults ──────────────────────────────────────────────────────────────────
+DEFAULT_CPU=2
+DEFAULT_RAM=2048
+DEFAULT_DISK=8
+DEFAULT_BRIDGE="vmbr0"
+DEFAULT_OS="debian"
+DEFAULT_OS_VERSION="13"
+
+# ── Zustand ───────────────────────────────────────────────────────────────────
+CTID="${CTID:-}"
+CPU="${CPU:-$DEFAULT_CPU}"
+RAM="${RAM:-$DEFAULT_RAM}"
+DISK="${DISK:-$DEFAULT_DISK}"
+UNPRIV="${UNPRIV:-1}"
+BRIDGE="${BRIDGE:-$DEFAULT_BRIDGE}"
+STATIC_IP="${STATIC_IP:-}"
+GATEWAY="${GATEWAY:-}"
+CT_PASSWORD="${CT_PASSWORD:-}"
+STORAGE="${STORAGE:-}"
+TEMPLATE_VOLID=""
+CT_IP=""
+NON_INTERACTIVE=0
+ACTION="install"
+CURRENT_STAGE="Initialisierung"
+# shellcheck disable=SC2034  # für Dokumentation/Erweiterbarkeit
+NPM_CERT_ID=1
+# shellcheck disable=SC2034  # für API-Referenz
+NPM_TOKEN=""
+
+# ── Admin-Credentials (fix, werden beim ersten Start in NPM gesetzt) ──────────
+ADMIN_EMAIL="admin@lichtvalley.local"
+ADMIN_PASSWORD="xgHyLQYeCsUXabw1BjeI"
+
+# ── Ausgabe ───────────────────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+  GN=$'\033[1;32m'; YW=$'\033[1;33m'; RD=$'\033[1;31m'
+  BL=$'\033[1;34m'; CL=$'\033[0m'
+else
+  GN=""; YW=""; RD=""; BL=""; CL=""
+fi
+msg_info() { printf '%s[INFO]%s %s\n' "$BL" "$CL" "$*"; }
+msg_ok()   { printf '%s[ OK ]%s %s\n' "$GN" "$CL" "$*"; }
+msg_warn() { printf '%s[WARN]%s %s\n' "$YW" "$CL" "$*"; }
+msg_err()  { printf '%s[FAIL]%s %s\n' "$RD" "$CL" "$*" >&2; }
+
+# Fehlerkette
+on_error() {
+  local exit_code=$1 line=$2 cmd=$3
+  {
+    printf '\n==================== FEHLER ====================\n'
+    printf 'Exit-Code : %s\n' "$exit_code"
+    printf 'Zeile     : %s\n' "$line"
+    printf 'Befehl    : %s\n' "$cmd"
+    printf 'Phase     : %s\n' "$CURRENT_STAGE"
+    printf 'CTID      : %s\n' "${CTID:-<noch nicht gesetzt>}"
+    printf '================================================\n'
+    printf 'Komplette Ausgabe steht oben. Für den vollen Trace erneut mit --debug starten.\n'
+  } >&2
+}
+trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
+
+usage() {
+  cat <<EOF
+${APP_NAME}-Installer für Proxmox VE
+
+  bash $0 [Optionen]
+
+Optionen:
+  --update           Vorhandene Installation aktualisieren (Container neu deployen)
+  --debug            Bash-Trace (set -x) für vollständige Fehlersuche
+  --non-interactive  Keine Rückfragen, Defaults + Umgebungsvariablen verwenden
+  -h, --help         Diese Hilfe
+
+Umgebungsvariablen: CTID CPU RAM DISK UNPRIV BRIDGE STATIC_IP GATEWAY
+                    STORAGE CT_PASSWORD
+EOF
+}
+
+# ── Argumente ───────────────────────────────────────────────────────────────
+while (($#)); do
+  case "$1" in
+    --update)          ACTION="update" ;;
+    --debug|-x)        set -x ;;
+    --non-interactive) NON_INTERACTIVE=1 ;;
+    -h|--help)         usage; exit 0 ;;
+    *)                 msg_err "Unbekannte Option: $1"; usage; exit 1 ;;
+  esac
+  shift
+done
+
+require_root() {
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || {
+    msg_err "Bitte als root ausführen (Proxmox-Shell oder sudo -i)."
+    exit 1
+  }
+  command -v pct >/dev/null || {
+    msg_err "pct nicht gefunden – läuft das auf einem Proxmox-VE-Host?"
+    exit 1
+  }
+}
+
+# ── Interaktion ─────────────────────────────────────────────────────────────
+ask() {
+  local prompt=$1 default=$2 __var=$3 answer=""
+  if ((NON_INTERACTIVE)); then
+    printf -v "$__var" '%s' "$default"
+    return
+  fi
+  if [[ -n "$default" ]]; then
+    read -erp "${prompt} [${default}]: " answer
+  else
+    read -erp "${prompt}: " answer
+  fi
+  printf -v "$__var" '%s' "${answer:-$default}"
+}
+
+ask_yes_no() {
+  local prompt=$1 default=${2:-n} answer=""
+  if ((NON_INTERACTIVE)); then
+    [[ "$default" == "y" ]]
+    return
+  fi
+  read -r -p "${prompt} [j/N]: " answer
+  answer=${answer:-$default}
+  [[ "$answer" =~ ^[jJyY]$ ]]
+}
+
+# ── Validierung ─────────────────────────────────────────────────────────────
+next_free_id() {
+  local id
+  id=$(pvesh get /cluster/nextid --output-format json 2>/dev/null | tr -d '"' || true)
+  [[ "$id" =~ ^[0-9]+$ ]] || id=100
+  while pct status "$id" &>/dev/null || qm status "$id" &>/dev/null; do
+    ((id++))
+  done
+  printf '%s\n' "$id"
+}
+
+validate_ctid() {
+  local id=$1
+  [[ "$id" =~ ^[0-9]+$ ]] || { msg_err "CTID muss numerisch sein."; return 1; }
+  ((id >= 100 && id <= 999999999)) || {
+    msg_err "CTID muss zwischen 100 und 999999999 liegen."
+    return 1
+  }
+  if pct status "$id" &>/dev/null || qm status "$id" &>/dev/null; then
+    msg_err "ID $id ist bereits belegt (CT oder VM)."
+    return 1
+  fi
+  return 0
+}
+
+# ── Storage: Thin-Pools zuerst, aber nur mit Reserve ────────────────────────
+select_storage() {
+  if [[ -n "$STORAGE" ]]; then
+    pvesm status --content rootdir 2>/dev/null | awk 'NR>1 {print $1}' \
+      | grep -qx "$STORAGE" || {
+      msg_err "Storage '$STORAGE' existiert nicht oder unterstützt kein rootdir."
+      exit 1
+    }
+    msg_warn "Storage '${STORAGE}' explizit vorgegeben – Platz/Reserve selbst geprüft?"
+    return
+  fi
+
+  local -a rows=()
+  mapfile -t rows < <(pvesm status --content rootdir 2>/dev/null | LC_ALL=C awk '
+    NR==1 { kib = ($0 ~ /KiB/) ? 1 : 0; next }
+    $3 != "active" { next }
+    {
+      total = $4
+      avail = $(NF-1)
+      div = kib ? 1048576 : 1073741824
+      printf "%s %s %.1f %.1f\n", $1, $2, total / div, avail / div
+    }')
+
+  local thin_pick="" thin_pick_avail="" other_pick="" other_pick_avail=""
+  local row name type total_gb avail_gb reserve_gb fits
+  for row in "${rows[@]}"; do
+    read -r name type total_gb avail_gb <<< "$row"
+    case "$type" in
+      lvmthin|zfspool|btrfs)
+        reserve_gb=$(LC_ALL=C awk -v t="$total_gb" 'BEGIN { r = t + 0; r = r * 0.25; if (r < 5) r = 5; printf "%.1f", r }')
+        fits=$(LC_ALL=C awk -v a="$avail_gb" -v d="$DISK" -v r="$reserve_gb" \
+          'BEGIN { a += 0; d += 0; r += 0; print (a - d >= r) ? "1" : "0" }')
+        ((fits)) && [[ -z "$thin_pick" ]] && { thin_pick="$name"; thin_pick_avail="$avail_gb"; }
+        ;;
+      dir|lvm)
+        fits=$(LC_ALL=C awk -v a="$avail_gb" -v d="$DISK" 'BEGIN { a += 0; d += 0; print (a >= d) ? "1" : "0" }')
+        ((fits)) && [[ -z "$other_pick" ]] && { other_pick="$name"; other_pick_avail="$avail_gb"; }
+        ;;
+    esac
+  done
+
+  if [[ -n "$thin_pick" ]]; then
+    STORAGE="$thin_pick"
+    msg_info "Storage automatisch gewählt: ${STORAGE} (Thin-Pool, ${thin_pick_avail} GB frei)"
+  elif [[ -n "$other_pick" ]]; then
+    STORAGE="$other_pick"
+    msg_info "Storage automatisch gewählt: ${STORAGE} (${other_pick_avail} GB frei)"
+    msg_info "Hinweis: Thin-Pool hatte nicht genug Platz/Reserve – daher ${STORAGE}."
+  else
+    msg_err "Kein Storage hat genug freien Platz für ${DISK} GB (Thin-Pool zusätzlich mit 25 %/min. 5 GB Reserve)."
+    msg_info "pvesm status prüfen, aufräumen, kleineres Disk wählen oder STORAGE explizit setzen."
+    exit 1
+  fi
+}
+
+# ── Template ────────────────────────────────────────────────────────────────
+select_template() {
+  CURRENT_STAGE="Template"
+  msg_info "Aktualisiere Template-Liste (pveam update)"
+  pveam update >/dev/null
+
+  local tpl
+  tpl=$(pveam available --section system 2>/dev/null \
+    | awk -v p="^${DEFAULT_OS}-${DEFAULT_OS_VERSION}-standard_" '$2 ~ p {print $2}' \
+    | sort -V | tail -n1)
+  [[ -n "$tpl" ]] || {
+    msg_err "Kein Template ${DEFAULT_OS}-${DEFAULT_OS_VERSION}-standard verfügbar."
+    exit 1
+  }
+
+  msg_info "Lade Template ${tpl}"
+  pveam download local "$tpl" >/dev/null 2>&1 || true
+
+  TEMPLATE_VOLID=$(pveam list local 2>/dev/null | awk '{print $1}' \
+    | grep -F "$tpl" | head -n1 || true)
+  [[ -n "$TEMPLATE_VOLID" ]] || {
+    msg_err "Template ${tpl} wurde nicht in 'local' gefunden."
+    exit 1
+  }
+  msg_ok "Template: ${TEMPLATE_VOLID}"
+}
+
+# ── Container ───────────────────────────────────────────────────────────────
+create_container() {
+  CURRENT_STAGE="Container-Erstellung"
+  local net="name=eth0,bridge=${BRIDGE}"
+  if [[ -n "$STATIC_IP" ]]; then
+    net+=",ip=${STATIC_IP}"
+    [[ -n "$GATEWAY" ]] && net+=",gw=${GATEWAY}"
+  else
+    net+=",ip=dhcp"
+  fi
+
+  local -a args=(
+    "$CTID" "$TEMPLATE_VOLID"
+    --hostname "$APP_SLUG"
+    --cores "$CPU"
+    --memory "$RAM"
+    --swap "$RAM"
+    --rootfs "${STORAGE}:${DISK}"
+    --net0 "$net"
+    --unprivileged "$UNPRIV"
+    --features "nesting=1,keyctl=1"
+    --onboot 1
+    --start 1
+    --description "${APP_NAME} – ${REPO_URL}"
+  )
+  [[ -n "$CT_PASSWORD" ]] && args+=(--password "$CT_PASSWORD")
+
+  msg_info "Erstelle Container ${CTID}: ${CPU} vCPU, ${RAM} MB RAM, ${DISK} GB Disk, ${STORAGE}"
+  pct create "${args[@]}"
+  msg_ok "Container ${CTID} erstellt und gestartet"
+}
+
+wait_for_container() {
+  CURRENT_STAGE="Container-Start"
+  local i
+  for ((i = 1; i <= 60; i++)); do
+    pct status "$CTID" 2>/dev/null | grep -q running && break
+    sleep 1
+  done
+  pct status "$CTID" 2>/dev/null | grep -q running || {
+    msg_err "Container ${CTID} läuft nach 60 s nicht."
+    exit 1
+  }
+
+  for ((i = 1; i <= 90; i++)); do
+    CT_IP=$(pct exec "$CTID" -- ip -4 -o addr show dev eth0 2>/dev/null \
+      | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+    [[ -n "$CT_IP" ]] && break
+    sleep 1
+  done
+  [[ -n "$CT_IP" ]] || {
+    msg_err "Container ${CTID} hat keine IPv4-Adresse erhalten."
+    pct exec "$CTID" -- ip addr || true
+    exit 1
+  }
+  msg_ok "Container-IP: ${CT_IP}"
+}
+
+# ── Docker + NPM Installation ───────────────────────────────────────────────
+install_app() {
+  CURRENT_STAGE="Docker + NPM Installation"
+
+  msg_info "Installiere Docker CE + Compose im Container"
+  pct exec "$CTID" -- bash -c '
+    set -Eeuo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq curl ca-certificates gnupg lsb-release
+    curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/debian $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list
+    apt-get update -qq
+    apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    systemctl enable --now docker
+  '
+
+  # NPM Verzeichnis und Config
+  msg_info "Erstelle NPM Docker-Compose und Selbstsigniertes Zertifikat"
+  pct exec "$CTID" -- bash -c "
+    mkdir -p ${NPM_DIR}/data ${NPM_DIR}/letsencrypt
+    cd ${NPM_DIR}
+    
+    # .env mit Admin-Credentials (nur für ersten Start)
+    cat > .env <<ENV_EOF
+INITIAL_ADMIN_EMAIL=${ADMIN_EMAIL}
+INITIAL_ADMIN_PASSWORD=${ADMIN_PASSWORD}
+ENV_EOF
+    chmod 600 .env
+
+    # Wildcard-Selfsigned Cert für *.home.arpa + *.IP.sslip.io
+    cat > openssl.cnf <<'SSL_EOF'
+[req]
+distinguished_name = req_distinguished_name
+x509_extensions = v3_req
+prompt = no
+[req_distinguished_name]
+CN = *.home.arpa
+O = LichtValley LAN
+[v3_req]
+subjectAltName = DNS:*.home.arpa, DNS:*.${CT_IP}.sslip.io, DNS:${CT_IP}.sslip.io, IP:${CT_IP}
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+SSL_EOF
+    openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+      -keyout wildcard.key -out wildcard.crt -config openssl.cnf >/dev/null 2>&1
+    chmod 600 wildcard.key
+
+    # docker-compose.yml
+    # shellcheck disable=SC2140
+    cat > docker-compose.yml <<'COMPOSE_EOF'
+# shellcheck disable=SC2140
+services:
+  app:
+    image: jc21/nginx-proxy-manager:2.17.1
+    container_name: nginx-proxy-manager
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Berlin
+      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "81:81"
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+COMPOSE_EOF
+  "
+
+  # Start NPM und warte auf Backend
+  msg_info "Starte NPM Container und warte auf Backend"
+  pct exec "$CTID" -- bash -c "
+    cd ${NPM_DIR}
+    docker compose up -d
+    for i in {1..60}; do
+      if curl -fsS --max-time 3 http://127.0.0.1:81/ >/dev/null 2>&1; then
+        echo 'NPM UI erreichbar'
+        break
+      fi
+      sleep 2
+    done
+  "
+
+  # Wildcard-Cert in NPM hochladen und Proxy-Hosts anlegen
+  msg_info "Konfiguriere NPM: Wildcard-Cert + Proxy-Hosts"
+  configure_npm
+}
+
+configure_npm() {
+  # Login und Token holen
+  NPM_TOKEN=$(pct exec "$CTID" -- bash -c "
+    curl -sS --max-time 20 -X POST http://127.0.0.1:81/api/tokens \
+      -H 'Content-Type: application/json' \
+      -d '{\"identity\":\"${ADMIN_EMAIL}\",\"secret\":\"${ADMIN_PASSWORD}\"}' \
+      | jq -r .token
+  ")
+
+  # Wildcard Cert uploaden (Cert ID 1)
+  msg_info "Lade Wildcard-Zertifikat in NPM hoch"
+  # shellcheck disable=SC2034  # NPM_CERT_ID wird in create_proxy_host genutzt
+  pct exec "$CTID" -- bash -c "
+    curl -sS --max-time 30 -X POST http://127.0.0.1:81/api/nginx/certificates/1/upload \
+      -H 'Authorization: Bearer ${NPM_TOKEN}' \
+      -F 'certificate=@/opt/nginx-proxy-manager/wildcard.crt' \
+      -F 'certificate_key=@/opt/nginx-proxy-manager/wildcard.key' >/dev/null
+  "
+
+  # Proxy-Hosts für alle laufenden LichtValley-Dienste
+  local services=(
+    "admidio 10.120.1.228 8080 http"
+    "proxvpn 10.120.1.192 8090 http"
+    "opentick 10.120.1.193 8080 http"
+    "lifeos 10.120.1.216 8080 http"
+    "bulletjournal 10.120.1.232 8000 http"
+    "daily-planner 10.120.1.132 8080 http"
+    "vereinsradar 10.120.1.26 8793 http"
+    "stromnetz-live 10.120.1.64 8796 http"
+    "hermes-life-os 10.120.1.163 8080 http"
+    "alideals 10.120.1.187 8796 http"
+    "sva-studio 10.120.1.169 443 https"
+    "doco-cd 10.120.1.241 8080 http"
+  )
+
+  for svc in "${services[@]}"; do
+    read -r name ip port scheme <<< "$svc"
+    create_proxy_host "$name" "$ip" "$port" "$scheme"
+  done
+}
+
+create_proxy_host() {
+  local name=$1 ip=$2 port=$3 scheme=$4
+  local adv_config=""
+  [[ "$name" == "doco-cd" ]] && adv_config='proxy_redirect ~^http://([^:/]+):8080/(.*)$ $scheme://$1/$2;'
+
+  msg_info "Erstelle Proxy-Host: ${name}.home.arpa -> ${scheme}://${ip}:${port}"
+  pct exec "$CTID" -- bash -c "
+    curl -sS --max-time 20 -X POST http://127.0.0.1:81/api/nginx/proxy-hosts \
+      -H 'Authorization: Bearer ${NPM_TOKEN}' \
+      -H 'Content-Type: application/json' \
+      -d '{
+        \"domain_names\": [\"${name}.home.arpa\", \"${name}.${CT_IP}.sslip.io\"],
+        \"forward_scheme\": \"${scheme}\",
+        \"forward_host\": \"${ip}\",
+        \"forward_port\": ${port},
+        \"certificate_id\": 1,
+        \"ssl_forced\": false,
+        \"hsts_enabled\": false,
+        \"hsts_subdomains\": false,
+        \"trust_forwarded_proto\": true,
+        \"http2_support\": true,
+        \"block_exploits\": true,
+        \"caching_enabled\": false,
+        \"allow_websocket_upgrade\": true,
+        \"access_list_id\": 0,
+        \"advanced_config\": \"${adv_config}\",
+        \"enabled\": true,
+        \"meta\": {},
+        \"locations\": []
+      }' >/dev/null
+  "
+}
+
+setup_service() {
+  # NPM läuft als Docker-Container, kein systemd-Service nötig (Docker restart policy)
+  msg_info "NPM läuft per Docker restart:unless-stopped – systemd-Unit nicht nötig"
+}
+
+verify() {
+  CURRENT_STAGE="Verifikation"
+  local ok=1
+
+  # NPM Container läuft?
+  if pct exec "$CTID" -- docker ps --format '{{.Names}}' | grep -q nginx-proxy-manager; then
+    msg_ok "NPM Docker-Container läuft"
+  else
+    msg_err "NPM Docker-Container läuft NICHT"
+    ok=0
+  fi
+
+  # Admin-UI erreichbar?
+  if curl -fsS --max-time 10 "http://${CT_IP}:${APP_PORT}${HEALTH_PATH}" >/dev/null; then
+    msg_ok "NPM Admin-UI erreichbar unter http://${CT_IP}:${APP_PORT}${HEALTH_PATH}"
+  else
+    msg_err "NPM Admin-UI nicht erreichbar auf Port ${APP_PORT}"
+    ok=0
+  fi
+
+  # Test ein paar Proxy-Hosts (Host-Header)
+  for host in admidio lifeos daily-planner; do
+    if curl -fsS --max-time 8 -H "Host: ${host}.home.arpa" "http://${CT_IP}/" >/dev/null 2>&1; then
+      msg_ok "Proxy ${host}.home.arpa -> OK"
+    else
+      msg_warn "Proxy ${host}.home.arpa -> noch nicht erreichbar (DNS-Eintrag im Router nötig)"
+    fi
+  done
+
+  if ((!ok)); then
+    msg_info "---- Diagnose ----"
+    pct exec "$CTID" -- docker logs nginx-proxy-manager --tail 30 2>&1 || true
+    msg_err "Installation unvollständig – siehe Ausgabe oben."
+    exit 1
+  fi
+}
+
+summary() {
+  printf '\n'
+  msg_ok "${APP_NAME} wurde erfolgreich installiert."
+  printf '  Admin-UI  : %shttp://%s:%s%s\n' "$GN" "$CT_IP" "$APP_PORT" "$CL"
+  printf '  DNS-Name  : %shttp://nginx-proxy-manager.home.arpa:%s%s\n' "$GN" "$APP_PORT" "$CL"
+  printf '  Login     : %s / %s\n' "$ADMIN_EMAIL" "$ADMIN_PASSWORD"
+  printf '  Hostname  : %s\n' "$APP_SLUG"
+  printf '  CTID      : %s\n' "$CTID"
+  local storage_info="${STORAGE:-}"
+  if [[ -z "$storage_info" ]]; then
+    storage_info=$(pct config "$CTID" 2>/dev/null \
+      | awk -F': ' '/^rootfs/ {split($2, a, ":"); print a[1]; exit}' || true)
+  fi
+  printf '  Ressourcen: %s vCPU, %s MB RAM, %s GB Disk' "$CPU" "$RAM" "$DISK"
+  [[ -n "$storage_info" ]] && printf ' (%s)' "$storage_info"
+  printf '\n'
+  if [[ -n "$CT_PASSWORD" ]]; then
+    printf '  Root-PW   : %s (wird im Klartext angezeigt – danach ändern!)\n' "$CT_PASSWORD"
+  fi
+  printf '\n'
+  printf '%sWICHTIG:%s Im Router (10.120.1.1) lokale A-Records anlegen:\n' "$YW" "$CL"
+  printf '  admidio.home.arpa          -> 10.120.1.115\n'
+  printf '  proxvpn.home.arpa          -> 10.120.1.115\n'
+  printf '  opentick.home.arpa         -> 10.120.1.115\n'
+  printf '  lifeos.home.arpa           -> 10.120.1.115\n'
+  printf '  bulletjournal.home.arpa    -> 10.120.1.115\n'
+  printf '  daily-planner.home.arpa    -> 10.120.1.115\n'
+  printf '  vereinsradar.home.arpa     -> 10.120.1.115\n'
+  printf '  stromnetz-live.home.arpa   -> 10.120.1.115\n'
+  printf '  hermes-life-os.home.arpa   -> 10.120.1.115\n'
+  printf '  alideals.home.arpa         -> 10.120.1.115\n'
+  printf '  sva-studio.home.arpa       -> 10.120.1.115\n'
+  printf '  doco-cd.home.arpa          -> 10.120.1.115\n'
+  printf '  (nginx-proxy-manager.home.arpa zeigt per DHCP automatisch auf %s)\n' "$CT_IP"
+  printf '\n'
+  printf '  Update    : bash %s --update\n' "$0"
+  printf '  Konsole   : pct enter %s\n' "$CTID"
+}
+
+# ── Update ──────────────────────────────────────────────────────────────────
+update_script() {
+  CURRENT_STAGE="Update"
+  pct status "$CTID" &>/dev/null || {
+    msg_err "Container ${CTID} existiert nicht."
+    exit 1
+  }
+  pct status "$CTID" | grep -q running || pct start "$CTID"
+  wait_for_container
+
+  msg_info "Aktualisiere NPM Image und neu deployen"
+  pct exec "$CTID" -- bash -c "
+    cd ${NPM_DIR}
+    docker compose pull
+    docker compose up -d
+    # Cert und Proxy-Hosts bleiben in /data erhalten
+  "
+  sleep 5
+  verify
+  msg_ok "Update abgeschlossen."
+}
+
+# ── Hauptablauf ─────────────────────────────────────────────────────────────
+main() {
+  require_root
+
+  if [[ "$ACTION" == "update" ]]; then
+    if [[ -z "$CTID" ]]; then
+      if ((NON_INTERACTIVE)); then
+        msg_err "Für --update muss CTID gesetzt sein."
+        exit 1
+      fi
+      ask "Container-ID der bestehenden Installation" "" CTID
+    fi
+    update_script
+    summary
+    exit 0
+  fi
+
+  if [[ -z "$CTID" ]]; then
+    CTID=$(next_free_id)
+  fi
+
+  # Idempotenz
+  if pct status "$CTID" &>/dev/null; then
+    msg_warn "Container ${CTID} existiert bereits."
+    if ask_yes_no "Update von ${APP_NAME} in ${CTID} durchführen?" y; then
+      update_script
+      summary
+      exit 0
+    fi
+    msg_info "Kein Update gewünscht – beende."
+    exit 0
+  fi
+
+  # Interaktive Abfragen
+  if ((!NON_INTERACTIVE)); then
+    local input
+    ask "Container-ID" "$CTID" input
+    while ! validate_ctid "$input"; do
+      ask "Container-ID" "$CTID" input
+    done
+    CTID="$input"
+
+    ask "CPU-Kerne" "$CPU" CPU
+    ask "RAM in MB" "$RAM" RAM
+    ask "Disk in GB" "$DISK" DISK
+
+    if ask_yes_no "Unprivileged Container (empfohlen)?" y; then
+      UNPRIV=1
+    else
+      UNPRIV=0
+      msg_warn "Privileged Container: mehr Rechte im Host-Kernel. Nur wenn die App es zwingend braucht."
+    fi
+
+    ask "Statische IP (CIDR, leer = DHCP)" "$STATIC_IP" STATIC_IP
+    if [[ -n "$STATIC_IP" ]]; then
+      ask "Gateway" "$GATEWAY" GATEWAY
+    fi
+    ask "Root-Passwort für den Container (leer = generieren)" "$CT_PASSWORD" CT_PASSWORD
+    [[ -n "$CT_PASSWORD" ]] || CT_PASSWORD=$(openssl rand -base64 12)
+  fi
+
+  select_storage
+  select_template
+  validate_ctid "$CTID" || exit 1
+  create_container
+  wait_for_container
+  install_app
+  setup_service
+  verify
+  summary
+}
+
+main "$@"
