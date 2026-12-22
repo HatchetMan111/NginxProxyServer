@@ -400,6 +400,119 @@ services:
       - ./letsencrypt:/etc/letsencrypt
 COMPOSE_EOF
 
+  # 6. Login-Daten für die NPM-API (JSON, chmod 600)
+  cat <<LOGIN_EOF | pct exec "$CTID" -- tee "$NPM_DIR/login.json" >/dev/null
+{"identity":"$ADMIN_EMAIL","secret":"$ADMIN_PASSWORD"}
+LOGIN_EOF
+  pct exec "$CTID" -- chmod 600 "$NPM_DIR/login.json"
+
+  # 7. Liste der zu proxenden Dienste (Name IP Port Schema)
+  cat <<SERVICES_EOF | pct exec "$CTID" -- tee "$NPM_DIR/services.txt" >/dev/null
+admidio 10.120.1.228 8080 http
+proxvpn 10.120.1.192 8090 http
+opentick 10.120.1.193 8080 http
+lifeos 10.120.1.216 8080 http
+bulletjournal 10.120.1.232 8000 http
+daily-planner 10.120.1.132 8080 http
+vereinsradar 10.120.1.26 8793 http
+stromnetz-live 10.120.1.64 8796 http
+hermes-life-os 10.120.1.163 8080 http
+alideals 10.120.1.187 8796 http
+sva-studio 10.120.1.169 443 https
+doco-cd 10.120.1.241 8080 http
+SERVICES_EOF
+
+  # 8. Container-seitiges Setup-Skript (wartet auf API, Login, Cert, Proxy-Hosts)
+  cat <<'NPM_SETUP_EOF' | pct exec "$CTID" -- tee "$NPM_DIR/npm-setup.sh" >/dev/null
+#!/usr/bin/env bash
+set -Eeuo pipefail
+BASE="http://127.0.0.1:81"
+DIR="/opt/nginx-proxy-manager"
+CT_IP="${CT_IP:?CT_IP fehlt}"
+CERT_FILE="$DIR/wildcard.crt"
+KEY_FILE="$DIR/wildcard.key"
+SERVICES_FILE="$DIR/services.txt"
+LOGIN_FILE="$DIR/login.json"
+
+# 1) Warten bis Backend-API antwortet + Login
+TOKEN=""
+for i in $(seq 1 90); do
+  TOKEN=$(curl -sS --max-time 5 -X POST "$BASE/api/tokens" \
+    -H 'Content-Type: application/json' -d @"$LOGIN_FILE" 2>/dev/null \
+    | jq -r '.token // empty' 2>/dev/null || true)
+  [ -n "$TOKEN" ] && break
+  sleep 2
+done
+if [ -z "$TOKEN" ]; then
+  echo "NPM-Login fehlgeschlagen (Backend nicht bereit?)" >&2
+  exit 1
+fi
+echo "NPM-Login OK"
+
+# 2) Wildcard-Zertifikat anlegen (falls nicht vorhanden)
+CERT_ID=$(curl -sS --max-time 20 -H "Authorization: Bearer $TOKEN" \
+  "$BASE/api/nginx/certificates" 2>/dev/null \
+  | jq -r '.[] | select(.provider=="other") | select(.domain_names | index("*.home.arpa")) | .id' \
+  | head -n1 || true)
+if [ -z "$CERT_ID" ] || [ "$CERT_ID" = "null" ]; then
+  PAYLOAD=$(jq -n \
+    --rawfile cert "$CERT_FILE" \
+    --rawfile key "$KEY_FILE" \
+    --arg ct "$CT_IP" \
+    '{provider:"other", nice_name:"Wildcard *.home.arpa (self-signed)",
+      domain_names:["*.home.arpa", ("*."+$ct+".sslip.io"), ($ct+".sslip.io")],
+      meta:{certificate:$cert, certificate_key:$key}}')
+  CERT_ID=$(curl -sS --max-time 20 -X POST "$BASE/api/nginx/certificates" \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d "$PAYLOAD" | jq -r '.id // empty')
+fi
+[ -n "$CERT_ID" ] && [ "$CERT_ID" != "null" ] || { echo "Zertifikat-Anlage fehlgeschlagen" >&2; exit 1; }
+echo "Zertifikat-ID: $CERT_ID"
+
+# 3) Zertifikat-Dateien hochladen (schreibt /data/custom_ssl/npm-$CERT_ID)
+curl -sS --max-time 30 -X POST "$BASE/api/nginx/certificates/$CERT_ID/upload" \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "certificate=@$CERT_FILE" \
+  -F "certificate_key=@$KEY_FILE" >/dev/null
+echo "Zertifikat hochgeladen"
+
+# 4) Proxy-Hosts anlegen (idempotent)
+while read -r name ip port scheme; do
+  [ -n "$name" ] || continue
+  DOM1="$name.home.arpa"
+  DOM2="$name.$CT_IP.sslip.io"
+  EXISTS=$(curl -sS --max-time 20 -H "Authorization: Bearer $TOKEN" \
+    "$BASE/api/nginx/proxy-hosts" | jq --arg d "$DOM1" '[.[] | select(.domain_names | index($d))] | length')
+  if [ "$EXISTS" != "0" ]; then
+    echo "EXISTS $DOM1"
+    continue
+  fi
+  ADV=""
+  if [ "$name" = "doco-cd" ]; then
+    ADV='proxy_redirect ~^http://([^:/]+):8080/(.*)$ $scheme://$1/$2;'
+  fi
+  PAYLOAD=$(jq -n \
+    --arg d1 "$DOM1" --arg d2 "$DOM2" --arg scheme "$scheme" \
+    --arg ip "$ip" --argjson port "$port" --argjson cert_id "$CERT_ID" \
+    --arg adv "$ADV" \
+    '{domain_names:[$d1,$d2], forward_scheme:$scheme, forward_host:$ip, forward_port:$port,
+      certificate_id:$cert_id, ssl_forced:false, hsts_enabled:false, hsts_subdomains:false,
+      trust_forwarded_proto:true, http2_support:true, block_exploits:true,
+      caching_enabled:false, allow_websocket_upgrade:true, access_list_id:0,
+      advanced_config:$adv, enabled:true, meta:{}, locations:[]}')
+  CODE=$(curl -sS --max-time 20 -o /tmp/proxy-host.json -w '%{http_code}' \
+    -X POST "$BASE/api/nginx/proxy-hosts" \
+    -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+    -d "$PAYLOAD")
+  if [ "$CODE" = "201" ] || [ "$CODE" = "200" ]; then
+    echo "CREATED $DOM1 -> $scheme://$ip:$port"
+  else
+    echo "FEHLER $DOM1 (HTTP $CODE): $(head -c 200 /tmp/proxy-host.json)" >&2
+  fi
+done < "$SERVICES_FILE"
+NPM_SETUP_EOF
+  pct exec "$CTID" -- chmod 700 "$NPM_DIR/npm-setup.sh"
+
   # Start NPM und warte auf Backend
   msg_info "Starte NPM Container und warte auf Backend"
   pct exec "$CTID" -- bash -c "
@@ -416,81 +529,7 @@ COMPOSE_EOF
 
   # Wildcard-Cert in NPM hochladen und Proxy-Hosts anlegen
   msg_info "Konfiguriere NPM: Wildcard-Cert + Proxy-Hosts"
-  configure_npm
-}
-
-configure_npm() {
-  # Login und Token holen
-  NPM_TOKEN=$(pct exec "$CTID" -- bash -c "
-    curl -sS --max-time 20 -X POST http://127.0.0.1:81/api/tokens \
-      -H 'Content-Type: application/json' \
-      -d '{\"identity\":\"${ADMIN_EMAIL}\",\"secret\":\"${ADMIN_PASSWORD}\"}' \
-      | jq -r .token
-  ")
-
-  # Wildcard Cert uploaden (Cert ID 1)
-  msg_info "Lade Wildcard-Zertifikat in NPM hoch"
-  # shellcheck disable=SC2034  # NPM_CERT_ID wird in create_proxy_host genutzt
-  pct exec "$CTID" -- bash -c "
-    curl -sS --max-time 30 -X POST http://127.0.0.1:81/api/nginx/certificates/1/upload \
-      -H 'Authorization: Bearer ${NPM_TOKEN}' \
-      -F 'certificate=@/opt/nginx-proxy-manager/wildcard.crt' \
-      -F 'certificate_key=@/opt/nginx-proxy-manager/wildcard.key' >/dev/null
-  "
-
-  # Proxy-Hosts für alle laufenden LichtValley-Dienste
-  local services=(
-    "admidio 10.120.1.228 8080 http"
-    "proxvpn 10.120.1.192 8090 http"
-    "opentick 10.120.1.193 8080 http"
-    "lifeos 10.120.1.216 8080 http"
-    "bulletjournal 10.120.1.232 8000 http"
-    "daily-planner 10.120.1.132 8080 http"
-    "vereinsradar 10.120.1.26 8793 http"
-    "stromnetz-live 10.120.1.64 8796 http"
-    "hermes-life-os 10.120.1.163 8080 http"
-    "alideals 10.120.1.187 8796 http"
-    "sva-studio 10.120.1.169 443 https"
-    "doco-cd 10.120.1.241 8080 http"
-  )
-
-  for svc in "${services[@]}"; do
-    read -r name ip port scheme <<< "$svc"
-    create_proxy_host "$name" "$ip" "$port" "$scheme"
-  done
-}
-
-create_proxy_host() {
-  local name=$1 ip=$2 port=$3 scheme=$4
-  local adv_config=""
-  [[ "$name" == "doco-cd" ]] && adv_config='proxy_redirect ~^http://([^:/]+):8080/(.*)$ $scheme://$1/$2;'
-
-  msg_info "Erstelle Proxy-Host: ${name}.home.arpa -> ${scheme}://${ip}:${port}"
-  pct exec "$CTID" -- bash -c "
-    curl -sS --max-time 20 -X POST http://127.0.0.1:81/api/nginx/proxy-hosts \
-      -H 'Authorization: Bearer ${NPM_TOKEN}' \
-      -H 'Content-Type: application/json' \
-      -d '{
-        \"domain_names\": [\"${name}.home.arpa\", \"${name}.${CT_IP}.sslip.io\"],
-        \"forward_scheme\": \"${scheme}\",
-        \"forward_host\": \"${ip}\",
-        \"forward_port\": ${port},
-        \"certificate_id\": 1,
-        \"ssl_forced\": false,
-        \"hsts_enabled\": false,
-        \"hsts_subdomains\": false,
-        \"trust_forwarded_proto\": true,
-        \"http2_support\": true,
-        \"block_exploits\": true,
-        \"caching_enabled\": false,
-        \"allow_websocket_upgrade\": true,
-        \"access_list_id\": 0,
-        \"advanced_config\": \"${adv_config}\",
-        \"enabled\": true,
-        \"meta\": {},
-        \"locations\": []
-      }' >/dev/null
-  "
+  pct exec "$CTID" -- env "CT_IP=${CT_IP}" bash "$NPM_DIR/npm-setup.sh"
 }
 
 setup_service() {
@@ -556,18 +595,18 @@ summary() {
   fi
   printf '\n'
   printf '%sWICHTIG:%s Im Router (10.120.1.1) lokale A-Records anlegen:\n' "$YW" "$CL"
-  printf '  admidio.home.arpa          -> 10.120.1.115\n'
-  printf '  proxvpn.home.arpa          -> 10.120.1.115\n'
-  printf '  opentick.home.arpa         -> 10.120.1.115\n'
-  printf '  lifeos.home.arpa           -> 10.120.1.115\n'
-  printf '  bulletjournal.home.arpa    -> 10.120.1.115\n'
-  printf '  daily-planner.home.arpa    -> 10.120.1.115\n'
-  printf '  vereinsradar.home.arpa     -> 10.120.1.115\n'
-  printf '  stromnetz-live.home.arpa   -> 10.120.1.115\n'
-  printf '  hermes-life-os.home.arpa   -> 10.120.1.115\n'
-  printf '  alideals.home.arpa         -> 10.120.1.115\n'
-  printf '  sva-studio.home.arpa       -> 10.120.1.115\n'
-  printf '  doco-cd.home.arpa          -> 10.120.1.115\n'
+  printf '  admidio.home.arpa          -> %s\n' "$CT_IP"
+  printf '  proxvpn.home.arpa          -> %s\n' "$CT_IP"
+  printf '  opentick.home.arpa         -> %s\n' "$CT_IP"
+  printf '  lifeos.home.arpa           -> %s\n' "$CT_IP"
+  printf '  bulletjournal.home.arpa    -> %s\n' "$CT_IP"
+  printf '  daily-planner.home.arpa    -> %s\n' "$CT_IP"
+  printf '  vereinsradar.home.arpa     -> %s\n' "$CT_IP"
+  printf '  stromnetz-live.home.arpa   -> %s\n' "$CT_IP"
+  printf '  hermes-life-os.home.arpa   -> %s\n' "$CT_IP"
+  printf '  alideals.home.arpa         -> %s\n' "$CT_IP"
+  printf '  sva-studio.home.arpa       -> %s\n' "$CT_IP"
+  printf '  doco-cd.home.arpa          -> %s\n' "$CT_IP"
   printf '  (nginx-proxy-manager.home.arpa zeigt per DHCP automatisch auf %s)\n' "$CT_IP"
   printf '\n'
   printf '  Update    : bash %s --update\n' "$0"
