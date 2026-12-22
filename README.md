@@ -7,20 +7,20 @@ One-Click-Installer für **Nginx Proxy Manager (NPM)** als unprivilegierter LXC-
 ## 🚀 One-Liner (GitHub, getestet auf ProxSmartHome PVE 9.1.1)
 
 ```bash
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyManagerServer/main/install/nginx-proxy-manager.sh)"
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)"
 ```
 
 ### Nicht-interaktiv (Automation)
 
 ```bash
 CTID=104 CPU=2 RAM=2048 DISK=8 \
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyManagerServer/main/install/nginx-proxy-manager.sh)" -- --non-interactive
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --non-interactive
 ```
 
 ### Update
 
 ```bash
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyManagerServer/main/install/nginx-proxy-manager.sh)" -- --update
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update
 ```
 
 > **Hinweis:** Die Optionen stehen **hinter** dem schließenden Anführungszeichen. Der Installer erkennt sie über das `$0`-Fallback auch im `bash -c`-Modus.
@@ -128,36 +128,43 @@ doco-cd.home.arpa          -> <NPM-CT-IP>
 
 ```bash
 # Über GitHub-Raw (empfohlen – identisch mit Installer-One-Liner)
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyManagerServer/main/install/nginx-proxy-manager.sh)" -- --update
+CTID=104 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update
 
 # Oder lokal, wenn das Script bereits auf dem Host liegt:
-bash /pfad/zu/nginx-proxy-manager.sh --update
+CTID=104 bash /pfad/zu/nginx-proxy-manager.sh --update
 ```
 
 - Zieht neues `jc21/nginx-proxy-manager:2.17.1` Image (`docker compose pull`)
 - Deployt neu (`docker compose up -d`)
 - **Daten bleiben erhalten** (`/data`, `/letsencrypt` sind Bind-Mounts)
 - Certs & Proxy-Hosts müssen **nicht** neu angelegt werden
+- **Nicht-interaktiv (`--non-interactive`) benötigt `CTID=…`** – interaktiv wird die Container-ID abgefragt.
 
 ---
 
 ## 🧪 Verifikation (Live-Test auf ProxSmartHome)
 
+Getestet am **22.12.2026** auf **ProxSmartHome** (`10.120.1.11`, PVE 9.1.1, Kernel 6.17.2-2-pve) über den **veröffentlichten GitHub-One-Liner** (Raw-URL, Commit `1b21147`):
+
 | Test | Ergebnis |
 |------|----------|
-| Installation (One-Liner) | ✅ Exit 0 |
-| CT angelegt (`nginx-proxy-manager`, ID 104) | ✅ |
+| Installation (One-Liner, `--non-interactive`) | ✅ Exit 0 |
+| CT angelegt (`nginx-proxy-manager`, ID 104, Debian 13 amd64) | ✅ |
 | `onboot=1`, `unprivileged=1`, `nesting=1,keyctl=1` | ✅ |
-| Docker CE + Compose im CT | ✅ |
-| NPM Container `Up` | ✅ |
+| Storage-Wahl (Thin-Pool-Reserve unterschritten → `local`) | ✅ |
+| Template-Auswahl arch-spezifisch (`amd64`/`arm64`) | ✅ |
+| Docker CE + Compose im CT | ✅ (`Docker 29.10.2`, `Compose v5.8.1`) |
+| NPM Container `Up` (`jc21/nginx-proxy-manager:2.17.1`) | ✅ |
 | Admin-UI `http://<CT-IP>:81` | ✅ HTTP 200 |
-| Wildcard-Cert upload (Cert-ID 1) | ✅ |
-| 12 Proxy-Hosts angelegt | ✅ |
-| Proxy per Host-Header testbar | ✅ (z. B. `admidio.home.arpa`) |
-| **Reboot-Test** (`pct reboot 104`) | ✅ Service + UI nach ~10 s wieder da, IP gleich |
-| **Update-Test** (`--update`) | ✅ Exit 0, Daten erhalten, UI grün |
+| NPM-Login per API (`INITIAL_ADMIN_*` aus `.env`) | ✅ |
+| Wildcard-Cert angelegt + hochgeladen (Cert-ID 1) | ✅ (`/data/custom_ssl/npm-1/{fullchain,privkey}.pem`) |
+| 12 Proxy-Hosts angelegt | ✅ 12/12 `CREATED` |
+| Proxy per HTTP + Host-Header testbar | ✅ (`admidio` 303, `lifeos` 302, `daily-planner` 200) |
+| HTTPS mit SNI (`--resolve`) + Wildcard-Cert | ✅ (`* .home.arpa`, `*.10.120.1.51.sslip.io`, IP) |
+| **Reboot-Test** (`pct reboot 104`) | ✅ IP gleich (`10.120.1.51`), UI 200, Proxies 302/200/303 |
+| **Update-Test** (`--update --non-interactive`, `CTID=104`) | ✅ Exit 0, Daten + Proxies erhalten, UI grün |
 
-**Letzter Test:** 22.12.2026 auf ProxSmartHome (PVE 9.1.1, Kernel 6.17.2-2-pve), CT 104 @ `10.120.1.115`.
+**Letzter Test:** 22.12.2026, CT 104 @ `10.120.1.51` (DHCP – IP kann sich bei Neuinstallation ändern; `nginx-proxy-manager.home.arpa` folgt per DHCP-DNS automatisch).
 
 ---
 
@@ -173,8 +180,8 @@ docker logs nginx-proxy-manager -f
 # NPM neu starten
 cd /opt/nginx-proxy-manager && docker compose restart
 
-# Proxy-Hosts auflisten (CLI-Helper)
-# (optional: /root/npm-proxy.py list  –  liegt auf dem Host nach Install)
+# Setup-Skript erneut laufen lassen (Cert + Proxy-Hosts idempotent)
+CT_IP=$(hostname -I | awk '{print $1}') /opt/nginx-proxy-manager/npm-setup.sh
 ```
 
 ---

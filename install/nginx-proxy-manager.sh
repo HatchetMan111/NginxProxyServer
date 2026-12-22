@@ -609,7 +609,7 @@ summary() {
   printf '  doco-cd.home.arpa          -> %s\n' "$CT_IP"
   printf '  (nginx-proxy-manager.home.arpa zeigt per DHCP automatisch auf %s)\n' "$CT_IP"
   printf '\n'
-  printf '  Update    : bash %s --update\n' "$0"
+  printf '  Update    : CTID=%s bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update\n' "$CTID"
   printf '  Konsole   : pct enter %s\n' "$CTID"
 }
 
