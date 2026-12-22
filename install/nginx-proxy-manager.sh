@@ -343,29 +343,21 @@ install_app() {
     systemctl enable --now docker
   '
 
-  # NPM Verzeichnis und Config
+  # NPM Verzeichnis und Config - Dateien per pct push vom Host schreiben (sauberer als Heredoc-in-Heredoc)
   msg_info "Erstelle NPM Docker-Compose und Selbstsigniertes Zertifikat"
-  # Variablen an innere Shell übergeben (vermeidet Quoting-Probleme mit set -u)
-  pct exec "$CTID" -- bash -c "
-    set -Eeuo pipefail
-    export DEBIAN_FRONTEND=noninteractive
-    NPM_DIR='$NPM_DIR'
-    CT_IP='$CT_IP'
-    ADMIN_EMAIL='$ADMIN_EMAIL'
-    ADMIN_PASSWORD='$ADMIN_PASSWORD'
-    
-    mkdir -p \"\$NPM_DIR/data\" \"\$NPM_DIR/letsencrypt\"
-    cd \"\$NPM_DIR\"
-    
-    # .env mit Admin-Credentials (nur für ersten Start)
-    cat > .env <<ENV_EOF
-INITIAL_ADMIN_EMAIL=\$ADMIN_EMAIL
-INITIAL_ADMIN_PASSWORD=\$ADMIN_PASSWORD
+  
+  # 1. Verzeichnisse anlegen
+  pct exec "$CTID" -- bash -c "mkdir -p '$NPM_DIR/data' '$NPM_DIR/letsencrypt'"
+  
+  # 2. .env schreiben
+  cat <<ENV_EOF | pct exec "$CTID" -- tee "$NPM_DIR/.env" >/dev/null
+INITIAL_ADMIN_EMAIL=$ADMIN_EMAIL
+INITIAL_ADMIN_PASSWORD=$ADMIN_PASSWORD
 ENV_EOF
-    chmod 600 .env
-
-    # Wildcard-Selfsigned Cert für *.home.arpa + *.IP.sslip.io
-    cat > openssl.cnf <<'SSL_EOF'
+  pct exec "$CTID" -- chmod 600 "$NPM_DIR/.env"
+  
+  # 3. openssl.cnf schreiben
+  cat <<SSL_EOF | pct exec "$CTID" -- tee "$NPM_DIR/openssl.cnf" >/dev/null
 [req]
 distinguished_name = req_distinguished_name
 x509_extensions = v3_req
@@ -374,17 +366,22 @@ prompt = no
 CN = *.home.arpa
 O = LichtValley LAN
 [v3_req]
-subjectAltName = DNS:*.home.arpa, DNS:*.\$CT_IP.sslip.io, DNS:\$CT_IP.sslip.io, IP:\$CT_IP
+subjectAltName = DNS:*.home.arpa, DNS:*.$CT_IP.sslip.io, DNS:$CT_IP.sslip.io, IP:$CT_IP
 basicConstraints = CA:FALSE
 keyUsage = digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
 SSL_EOF
+  
+  # 4. Wildcard-Cert erzeugen
+  pct exec "$CTID" -- bash -c "
+    cd '$NPM_DIR'
     openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
       -keyout wildcard.key -out wildcard.crt -config openssl.cnf >/dev/null 2>&1
     chmod 600 wildcard.key
-
-    # docker-compose.yml
-    cat > docker-compose.yml <<'COMPOSE_EOF'
+  "
+  
+  # 5. docker-compose.yml schreiben
+  cat <<COMPOSE_EOF | pct exec "$CTID" -- tee "$NPM_DIR/docker-compose.yml" >/dev/null
 services:
   app:
     image: jc21/nginx-proxy-manager:2.17.1
@@ -395,14 +392,13 @@ services:
       INITIAL_ADMIN_EMAIL: \${INITIAL_ADMIN_EMAIL}
       INITIAL_ADMIN_PASSWORD: \${INITIAL_ADMIN_PASSWORD}
     ports:
-      - \"80:80\"
-      - \"443:443\"
-      - \"81:81\"
+      - "80:80"
+      - "443:443"
+      - "81:81"
     volumes:
       - ./data:/data
       - ./letsencrypt:/etc/letsencrypt
 COMPOSE_EOF
-  "
 
   # Start NPM und warte auf Backend
   msg_info "Starte NPM Container und warte auf Backend"
