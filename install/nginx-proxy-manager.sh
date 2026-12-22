@@ -345,14 +345,22 @@ install_app() {
 
   # NPM Verzeichnis und Config
   msg_info "Erstelle NPM Docker-Compose und Selbstsigniertes Zertifikat"
+  # Variablen an innere Shell übergeben (vermeidet Quoting-Probleme mit set -u)
   pct exec "$CTID" -- bash -c "
-    mkdir -p ${NPM_DIR}/data ${NPM_DIR}/letsencrypt
-    cd ${NPM_DIR}
+    set -Eeuo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    NPM_DIR='$NPM_DIR'
+    CT_IP='$CT_IP'
+    ADMIN_EMAIL='$ADMIN_EMAIL'
+    ADMIN_PASSWORD='$ADMIN_PASSWORD'
+    
+    mkdir -p \"\$NPM_DIR/data\" \"\$NPM_DIR/letsencrypt\"
+    cd \"\$NPM_DIR\"
     
     # .env mit Admin-Credentials (nur für ersten Start)
     cat > .env <<ENV_EOF
-INITIAL_ADMIN_EMAIL=${ADMIN_EMAIL}
-INITIAL_ADMIN_PASSWORD=${ADMIN_PASSWORD}
+INITIAL_ADMIN_EMAIL=\$ADMIN_EMAIL
+INITIAL_ADMIN_PASSWORD=\$ADMIN_PASSWORD
 ENV_EOF
     chmod 600 .env
 
@@ -366,7 +374,7 @@ prompt = no
 CN = *.home.arpa
 O = LichtValley LAN
 [v3_req]
-subjectAltName = DNS:*.home.arpa, DNS:*.${CT_IP}.sslip.io, DNS:${CT_IP}.sslip.io, IP:${CT_IP}
+subjectAltName = DNS:*.home.arpa, DNS:*.\$CT_IP.sslip.io, DNS:\$CT_IP.sslip.io, IP:\$CT_IP
 basicConstraints = CA:FALSE
 keyUsage = digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
@@ -376,9 +384,7 @@ SSL_EOF
     chmod 600 wildcard.key
 
     # docker-compose.yml
-    # shellcheck disable=SC2140
     cat > docker-compose.yml <<'COMPOSE_EOF'
-# shellcheck disable=SC2140
 services:
   app:
     image: jc21/nginx-proxy-manager:2.17.1
@@ -386,12 +392,12 @@ services:
     restart: unless-stopped
     environment:
       TZ: Europe/Berlin
-      INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL}
-      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD}
+      INITIAL_ADMIN_EMAIL: \${INITIAL_ADMIN_EMAIL}
+      INITIAL_ADMIN_PASSWORD: \${INITIAL_ADMIN_PASSWORD}
     ports:
-      - "80:80"
-      - "443:443"
-      - "81:81"
+      - \"80:80\"
+      - \"443:443\"
+      - \"81:81\"
     volumes:
       - ./data:/data
       - ./letsencrypt:/etc/letsencrypt
