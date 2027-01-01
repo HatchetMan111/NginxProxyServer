@@ -15,7 +15,7 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProx
 ### Nicht-interaktiv (Automation)
 
 ```bash
-CTID=121 CPU=2 RAM=2048 DISK=8 \
+CTID=123 CPU=2 RAM=2048 DISK=8 \
 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --non-interactive
 ```
 
@@ -153,7 +153,7 @@ doco-cd.home.arpa          -> <NPM-CT-IP>
 
 ```bash
 # Über GitHub-Raw (empfohlen – identisch mit Installer-One-Liner)
-CTID=121 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update
+CTID=123 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update
 
 # Oder lokal, wenn das Script bereits auf dem Host liegt:
 CTID=121 bash /pfad/zu/nginx-proxy-manager.sh --update
@@ -178,39 +178,45 @@ bash harness/run.sh
 Mockt `pct`, `pvesm`, `pveam`, `dpkg` und die NPM-API (Python-Server). Prüft u. a.:
 
 - `bash -n` + `shellcheck -S warning`
-- CLI: `--help`, unbekannte Option, Source-Guard
+- CLI: `--help`, `--help` im `bash -c`-Modus, unbekannte Option, Source-Guard
 - Versionsermittlung: Docker Hub → GitHub → Fallback
 - Storage-Wahl: Thin-Pool mit Reserve / zu voll → `dir` / Fehler
 - Template-Auswahl `amd64` & `arm64`, `find_ctid_by_hostname`
 - Default-Services (12) + Format
-- `npm-setup.sh`: Erstlauf (Cert + 3 Hosts inkl. HTTPS/`proxy_redirect`), Zweitlauf idempotent (`EXISTS`), leere `services.txt`
-- **39 Tests, 0 fehlgeschlagen**
+- `npm-setup.sh`: Erstlauf (Cert + 3 Hosts inkl. HTTPS/`proxy_redirect`), Zweitlauf idempotent (`EXISTS`, **Cert-Anzahl bleibt 1** – inkl. Simulation des NPM-`domain_names`-Formats `*.home.arpa,`), leere `services.txt`
+- **42 Tests, 0 fehlgeschlagen**
 
 ### Live-Test auf ProxSmartHome
 
-Getestet am **22.12.2026** auf **ProxSmartHome** (`10.120.1.11`, PVE 9.1.1, Kernel 6.17.2-2-pve) über den **veröffentlichten GitHub-One-Liner** (Raw-URL, Commit `1b21147`):
+Getestet am **01.01.2027** auf **ProxSmartHome** (`10.120.1.11`, PVE 9.1.1) über den **veröffentlichten GitHub-One-Liner** (Raw-URL `main`, Commit `e5284fb`):
 
 | Test | Ergebnis |
 |------|----------|
-| Installation (One-Liner, `--non-interactive`) | ✅ Exit 0 |
-| CT angelegt (`nginx-proxy-manager`, ID 104, Debian 13 amd64) | ✅ |
-| `onboot=1`, `unprivileged=1`, `nesting=1,keyctl=1` | ✅ |
-| Storage-Wahl (Thin-Pool-Reserve unterschritten → `local`) | ✅ |
-| Template-Auswahl arch-spezifisch (`amd64`/`arm64`) | ✅ |
-| Docker CE + Compose im CT | ✅ (`Docker 29.10.2`, `Compose v5.8.1`) |
+| Installation (One-Liner, `CTID=123 STORAGE=local DISK=6 --non-interactive`) | ✅ Exit 0 |
+| CT angelegt (`nginx-proxy-manager`, ID 123, Debian 13 amd64) | ✅ |
+| `onboot=1`, `unprivileged=1`, `nesting=1,keyctl=1`, 2 vCPU / 2048 MB / 6 GB | ✅ |
+| Storage-Auto-Wahl | ✅ korrekt abgelehnt: `local` 6,7 GB frei (< 8 GB), `local-lvm` 25 %-Reserve nicht gedeckt; daher explizit `STORAGE=local DISK=6` |
+| Template-Auswahl arch-spezifisch (`amd64`) | ✅ |
+| Docker CE + Compose im CT | ✅ (`Docker 29.10.2`, `Compose 5.8.1`; Docker-Hub-502 im ersten Lauf → 3× Pull/Start-Retry eingebaut) |
+| NPM-Version automatisch ermittelt | ✅ `2.17.1` (Docker Hub + GitHub-Release aktuell) |
 | NPM Container `Up` (`jc21/nginx-proxy-manager:2.17.1`) | ✅ |
-| Admin-UI `http://<CT-IP>:81` | ✅ HTTP 200 |
-| NPM-Login per API (`INITIAL_ADMIN_*` aus `.env`) | ✅ |
-| Wildcard-Cert angelegt + hochgeladen (Cert-ID 1) | ✅ (`/data/custom_ssl/npm-1/{fullchain,privkey}.pem`) |
+| Admin-UI `http://10.120.1.252:81` | ✅ HTTP 200 |
+| Zufälliges Admin-Passwort generiert + angezeigt + `admin-credentials.txt` (chmod 600) | ✅ (20 Zeichen, nicht mehr fest im Repo) |
+| Wildcard-Cert angelegt + hochgeladen (Cert-ID 1) | ✅ SAN: `*.home.arpa`, `*.10.120.1.252.sslip.io`, `10.120.1.252.sslip.io`, IP |
 | 12 Proxy-Hosts angelegt | ✅ 12/12 `CREATED` |
-| Proxy per HTTP + Host-Header testbar | ✅ (`admidio` 303, `lifeos` 302, `daily-planner` 200) |
-| HTTPS mit SNI (`--resolve`) + Wildcard-Cert | ✅ (`*.home.arpa`, `*.10.120.1.51.sslip.io`, IP) |
-| **Reboot-Test** (`pct reboot 104`) | ✅ IP gleich (`10.120.1.51`), UI 200, Proxies 302/200/303 |
-| **Update-Test** (`--update --non-interactive`, `CTID=104`) | ✅ Exit 0, Daten + Proxies erhalten, UI grün |
+| Proxies per HTTP + Host-Header | ⚠️ 502 – **alle 12 Backend-CTs sind am Testtag nicht erreichbar** (`000`); NPM leitet korrekt weiter |
+| HTTPS mit SNI (`--resolve`) | ✅ TLS terminiert mit Wildcard-Cert; 502 wegen Backend-Down |
+| `--status` One-Liner | ✅ CT running, IP, Container Up, UI 200, `proxy_hosts=12 certificates=1`, `onboot=1` |
+| **Reboot-Test** (`pct reboot 123`) | ✅ IP gleich (`10.120.1.252`), UI 200, Container Up |
+| **Update-Test** (`--update --non-interactive`, `CTID=123`) | ✅ Exit 0, 12/12 `EXISTS`, **Cert-ID 1 wiederverwendet (keine Duplikate)**, `npm-setup.sh` wird beim Update erneuert |
+| LAN-DNS `nginx-proxy-manager.home.arpa` | ✅ löst auf `10.120.1.252` auf |
 
-**Letzter Test:** 22.12.2026, CT 104 @ `10.120.1.51` (DHCP – IP kann sich bei Neuinstallation ändern; `nginx-proxy-manager.home.arpa` folgt per DHCP-DNS automatisch).
+**Durch den Live-Test gefundene und gefixte Bugs:**
+1. `BASH_SOURCE[0]: unbound variable` im `bash -c`-One-Liner (`set -u`) → Fallback `${BASH_SOURCE[0]:-$0}` + Harness-Test.
+2. Docker-Hub `502 Bad Gateway` beim Pull → 3× Retry für `docker compose pull && up` + klarer Abbruch bei UI-Timeout.
+3. NPM speichert Custom-Cert-`domain_names` als `["*.home.arpa,"]` (mit Komma) → Cert-Erkennung per `contains("*.home.arpa")`; Update schreibt `npm-setup.sh` jetzt neu, damit Fixes im CT ankommen.
 
-> Ergebnis des erneuten Audit-/Live-Tests (neue Version, zufälliges Admin-Passwort, `--status`, Update) wird nach dem Lauf hier ergänzt.
+**Letzter Test:** 01.01.2027, **CT 123 @ `10.120.1.252`** (DHCP, 6 GB auf `local`; `nginx-proxy-manager.home.arpa` folgt per DHCP-DNS). Backends waren am Testtag offline – Proxy-Hosts sind konfiguriert und werden grün, sobald die Dienste laufen.
 
 ---
 
