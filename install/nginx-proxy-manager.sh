@@ -533,7 +533,7 @@ echo "NPM-Login OK"
 # 2) Wildcard-Zertifikat anlegen (falls nicht vorhanden)
 CERT_ID=$(curl -sS --max-time 20 -H "Authorization: Bearer $TOKEN" \
   "$BASE/api/nginx/certificates" 2>/dev/null \
-  | jq -r '.[] | select(.provider=="other") | select(.domain_names | index("*.home.arpa")) | .id' \
+  | jq -r '.[] | select(.provider=="other") | select((.domain_names | tostring) | contains("*.home.arpa")) | .id' \
   | head -n1 || true)
 if [ -z "$CERT_ID" ] || [ "$CERT_ID" = "null" ]; then
   PAYLOAD=$(jq -n \

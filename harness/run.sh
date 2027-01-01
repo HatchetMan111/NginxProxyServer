@@ -346,8 +346,9 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/nginx/certificates":
             data = json.loads(self._body() or b"{}")
             cid = len(s["certs"]) + 1
+            dn = data.get("domain_names", [])
             rec = {"id": cid, "provider": data.get("provider"), "nice_name": data.get("nice_name"),
-                   "domain_names": data.get("domain_names", [])}
+                   "domain_names": ([dn[0] + ","] if dn else []), "requested_domain_names": dn}
             s["certs"].append(rec); save(s)
             return self._json(201, rec)
         if path.startswith("/api/nginx/certificates/") and path.endswith("/upload"):
@@ -431,6 +432,8 @@ assert_rc "" "$rc" "0"
 assert_contains "$out" "EXISTS svc-one.home.arpa"
 hosts_count=$(jq '.hosts | length' "$CERTSTATE")
 assert_eq "Hosts nach Zweitlauf" "$hosts_count" "3"
+certs_count=$(jq '.certs | length' "$CERTSTATE")
+assert_eq "Certs nach Zweitlauf (keine Duplikate)" "$certs_count" "1"
 
 t "npm-setup.sh: leere services.txt legt keine Hosts an"
 : > "$SD/services.txt"
