@@ -121,6 +121,11 @@ assert_contains "$out" "--status"
 assert_contains "$out" "--uninstall"
 assert_contains "$out" "--no-proxies"
 
+t "--help im bash -c One-Liner-Modus (BASH_SOURCE kann fehlen)"
+out=$(bash -c "$(cat "$SCRIPT")" -- --help 2>&1); rc=$?
+assert_rc "" "$rc" "0"
+assert_contains "$out" "--non-interactive"
+
 t "unbekannte Option"
 out=$(bash "$SCRIPT" --gibt-es-nicht 2>&1); rc=$?
 assert_rc "" "$rc" "1"
