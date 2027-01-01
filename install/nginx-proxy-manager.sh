@@ -425,85 +425,8 @@ COMPOSE_EOF
 }
 
 # ── Docker + NPM Installation ───────────────────────────────────────────────
-install_app() {
-  CURRENT_STAGE="Docker + NPM Installation"
-
-  msg_info "Installiere Docker CE + Compose im Container"
-  pct exec "$CTID" -- bash -c '
-    set -Eeuo pipefail
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq
-    apt-get install -y -qq curl ca-certificates gnupg lsb-release jq
-    curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/debian $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list
-    apt-get update -qq
-    apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin
-    systemctl enable --now docker
-  '
-
-  resolve_npm_version
-
-  # NPM Verzeichnis und Config - Dateien per pct push vom Host schreiben
-  msg_info "Erstelle NPM Docker-Compose und Selbstsigniertes Zertifikat"
-
-  # 1. Verzeichnisse anlegen
-  pct exec "$CTID" -- mkdir -p "$NPM_DIR/data" "$NPM_DIR/letsencrypt"
-
-  # 2. .env schreiben (INITIAL_ADMIN_* nur für den ersten Start)
-  cat <<ENV_EOF | pct exec "$CTID" -- tee "$NPM_DIR/.env" >/dev/null
-INITIAL_ADMIN_EMAIL=$ADMIN_EMAIL
-INITIAL_ADMIN_PASSWORD=$ADMIN_PASSWORD
-ENV_EOF
-  pct exec "$CTID" -- chmod 600 "$NPM_DIR/.env"
-
-  # 3. Zugangsdaten-Notiz im CT (lesbar für root)
-  cat <<CREDS_EOF | pct exec "$CTID" -- tee "$NPM_DIR/admin-credentials.txt" >/dev/null
-NPM_ADMIN_EMAIL=$ADMIN_EMAIL
-NPM_ADMIN_PASSWORD=$ADMIN_PASSWORD
-CREDS_EOF
-  pct exec "$CTID" -- chmod 600 "$NPM_DIR/admin-credentials.txt"
-
-  # 4. openssl.cnf schreiben
-  cat <<SSL_EOF | pct exec "$CTID" -- tee "$NPM_DIR/openssl.cnf" >/dev/null
-[req]
-distinguished_name = req_distinguished_name
-x509_extensions = v3_req
-prompt = no
-[req_distinguished_name]
-CN = *.home.arpa
-O = LichtValley LAN
-[v3_req]
-subjectAltName = DNS:*.home.arpa, DNS:*.$CT_IP.sslip.io, DNS:$CT_IP.sslip.io, IP:$CT_IP
-basicConstraints = CA:FALSE
-keyUsage = digitalSignature, keyEncipherment
-extendedKeyUsage = serverAuth
-SSL_EOF
-
-  # 5. Wildcard-Cert erzeugen
-  pct exec "$CTID" -- bash -c "
-    cd '$NPM_DIR'
-    openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
-      -keyout wildcard.key -out wildcard.crt -config openssl.cnf >/dev/null 2>&1
-    chmod 600 wildcard.key
-  "
-
-  # 6. docker-compose.yml schreiben
-  write_compose_file
-
-  # 7. Login-Daten für die NPM-API (JSON, chmod 600)
-  cat <<LOGIN_EOF | pct exec "$CTID" -- tee "$NPM_DIR/login.json" >/dev/null
-{"identity":"$ADMIN_EMAIL","secret":"$ADMIN_PASSWORD"}
-LOGIN_EOF
-  pct exec "$CTID" -- chmod 600 "$NPM_DIR/login.json"
-
-  # 8. Liste der zu proxenden Dienste (Name IP Port Schema)
-  if ((NO_PROXIES)); then
-    pct exec "$CTID" -- bash -c ": > '$NPM_DIR/services.txt'"
-  else
-    printf '%s\n' "$PROXY_SERVICES" | pct exec "$CTID" -- tee "$NPM_DIR/services.txt" >/dev/null
-  fi
-
-  # 9. Container-seitiges Setup-Skript (wartet auf API, Login, Cert, Proxy-Hosts)
+write_npm_setup_script() {
+  CURRENT_STAGE="Setup-Skript"
   cat <<'NPM_SETUP_EOF' | pct exec "$CTID" -- tee "$NPM_DIR/npm-setup.sh" >/dev/null
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -594,6 +517,88 @@ while read -r name ip port scheme; do
 done < "$SERVICES_FILE"
 NPM_SETUP_EOF
   pct exec "$CTID" -- chmod 700 "$NPM_DIR/npm-setup.sh"
+}
+
+install_app() {
+  CURRENT_STAGE="Docker + NPM Installation"
+
+  msg_info "Installiere Docker CE + Compose im Container"
+  pct exec "$CTID" -- bash -c '
+    set -Eeuo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y -qq curl ca-certificates gnupg lsb-release jq
+    curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/debian $(lsb_release -cs) stable" > /etc/apt/sources.list.d/docker.list
+    apt-get update -qq
+    apt-get install -y -qq docker-ce docker-ce-cli containerd.io docker-compose-plugin
+    systemctl enable --now docker
+  '
+
+  resolve_npm_version
+
+  # NPM Verzeichnis und Config - Dateien per pct push vom Host schreiben
+  msg_info "Erstelle NPM Docker-Compose und Selbstsigniertes Zertifikat"
+
+  # 1. Verzeichnisse anlegen
+  pct exec "$CTID" -- mkdir -p "$NPM_DIR/data" "$NPM_DIR/letsencrypt"
+
+  # 2. .env schreiben (INITIAL_ADMIN_* nur für den ersten Start)
+  cat <<ENV_EOF | pct exec "$CTID" -- tee "$NPM_DIR/.env" >/dev/null
+INITIAL_ADMIN_EMAIL=$ADMIN_EMAIL
+INITIAL_ADMIN_PASSWORD=$ADMIN_PASSWORD
+ENV_EOF
+  pct exec "$CTID" -- chmod 600 "$NPM_DIR/.env"
+
+  # 3. Zugangsdaten-Notiz im CT (lesbar für root)
+  cat <<CREDS_EOF | pct exec "$CTID" -- tee "$NPM_DIR/admin-credentials.txt" >/dev/null
+NPM_ADMIN_EMAIL=$ADMIN_EMAIL
+NPM_ADMIN_PASSWORD=$ADMIN_PASSWORD
+CREDS_EOF
+  pct exec "$CTID" -- chmod 600 "$NPM_DIR/admin-credentials.txt"
+
+  # 4. openssl.cnf schreiben
+  cat <<SSL_EOF | pct exec "$CTID" -- tee "$NPM_DIR/openssl.cnf" >/dev/null
+[req]
+distinguished_name = req_distinguished_name
+x509_extensions = v3_req
+prompt = no
+[req_distinguished_name]
+CN = *.home.arpa
+O = LichtValley LAN
+[v3_req]
+subjectAltName = DNS:*.home.arpa, DNS:*.$CT_IP.sslip.io, DNS:$CT_IP.sslip.io, IP:$CT_IP
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth
+SSL_EOF
+
+  # 5. Wildcard-Cert erzeugen
+  pct exec "$CTID" -- bash -c "
+    cd '$NPM_DIR'
+    openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+      -keyout wildcard.key -out wildcard.crt -config openssl.cnf >/dev/null 2>&1
+    chmod 600 wildcard.key
+  "
+
+  # 6. docker-compose.yml schreiben
+  write_compose_file
+
+  # 7. Login-Daten für die NPM-API (JSON, chmod 600)
+  cat <<LOGIN_EOF | pct exec "$CTID" -- tee "$NPM_DIR/login.json" >/dev/null
+{"identity":"$ADMIN_EMAIL","secret":"$ADMIN_PASSWORD"}
+LOGIN_EOF
+  pct exec "$CTID" -- chmod 600 "$NPM_DIR/login.json"
+
+  # 8. Liste der zu proxenden Dienste (Name IP Port Schema)
+  if ((NO_PROXIES)); then
+    pct exec "$CTID" -- bash -c ": > '$NPM_DIR/services.txt'"
+  else
+    printf '%s\n' "$PROXY_SERVICES" | pct exec "$CTID" -- tee "$NPM_DIR/services.txt" >/dev/null
+  fi
+
+  # 9. Container-seitiges Setup-Skript (wartet auf API, Login, Cert, Proxy-Hosts)
+  write_npm_setup_script
 
   # Start NPM und warte auf Backend (Pull/Start mit Retry gegen transiente Registry-Fehler)
   msg_info "Starte NPM Container und warte auf Backend"
@@ -806,6 +811,7 @@ update_script() {
 
   resolve_npm_version
   write_compose_file
+  write_npm_setup_script
 
   msg_info "Ziehe Image ${NPM_IMAGE} und deploye neu"
   pct exec "$CTID" -- bash -c "
