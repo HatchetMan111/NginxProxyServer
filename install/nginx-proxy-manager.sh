@@ -3,12 +3,12 @@
 #  Nginx Proxy Manager – Proxmox VE One-Liner Installer
 #  Repo:   https://github.com/NginxProxyManager/nginx-proxy-manager
 #  Zweck:  Erstellt einen unprivilegierten LXC-Container, installiert Docker CE
-#          + Compose, deployt NPM (jc21/nginx-proxy-manager:2.17.1) per
-#          docker-compose, erzeugt selbstsigniertes Wildcard-Zertifikat für
-#          *.home.arpa + *.IP.sslip.io, legt Proxy-Hosts für laufende
-#          LichtValley-Dienste an.
+#          + Compose, deployt NPM (jc21/nginx-proxy-manager, neueste stabile
+#          Version mit Fallback), erzeugt selbstsigniertes Wildcard-Zertifikat
+#          für *.home.arpa + *.<IP>.sslip.io und legt Proxy-Hosts für die
+#          angegebenen Dienste an (Default: laufende LichtValley-Dienste).
 #  Aufruf (auf dem Proxmox-Host, als root):
-#      bash nginx-proxy-manager.sh [--update] [--debug] [--non-interactive]
+#      bash nginx-proxy-manager.sh [--update|--status|--uninstall] [Optionen]
 #  Nicht-interaktiv (Automation):
 #      CTID=104 CPU=2 RAM=2048 DISK=8 bash nginx-proxy-manager.sh --non-interactive
 # =============================================================================
@@ -18,13 +18,29 @@ set -Eeuo pipefail
 APP_NAME="Nginx Proxy Manager"
 APP_SLUG="nginx-proxy-manager"
 APP_PORT=81                  # Admin-UI Port
-# shellcheck disable=SC2034  # in Update-Logik referenziert
-NPM_IMAGE="jc21/nginx-proxy-manager:2.17.1"
 REPO_URL="https://github.com/NginxProxyManager/nginx-proxy-manager"
 NPM_DIR="/opt/nginx-proxy-manager"
-# shellcheck disable=SC2034  # für Erweiterbarkeit
-SERVICE_NAME="nginx-proxy-manager"
 HEALTH_PATH="/"              # NPM Admin-UI liefert 200 auf /
+NPM_IMAGE_REPO="jc21/nginx-proxy-manager"
+NPM_VERSION_FALLBACK="2.17.1"
+NPM_VERSION="${NPM_VERSION:-}"   # leer = neueste stabile Version ermitteln
+NPM_IMAGE=""
+
+# Default: zu proxende Dienste (Zeilen: Name Backend-IP Port Schema)
+# Überschreibbar per Umgebungsvariable PROXY_SERVICES oder --no-proxies.
+DEFAULT_PROXY_SERVICES="admidio 10.120.1.228 8080 http
+proxvpn 10.120.1.192 8090 http
+opentick 10.120.1.193 8080 http
+lifeos 10.120.1.216 8080 http
+bulletjournal 10.120.1.232 8000 http
+daily-planner 10.120.1.132 8080 http
+vereinsradar 10.120.1.26 8793 http
+stromnetz-live 10.120.1.64 8796 http
+hermes-life-os 10.120.1.163 8080 http
+alideals 10.120.1.187 8796 http
+sva-studio 10.120.1.169 443 https
+doco-cd 10.120.1.241 8080 http"
+PROXY_SERVICES="${PROXY_SERVICES-$DEFAULT_PROXY_SERVICES}"
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 DEFAULT_CPU=2
@@ -33,6 +49,7 @@ DEFAULT_DISK=8
 DEFAULT_BRIDGE="vmbr0"
 DEFAULT_OS="debian"
 DEFAULT_OS_VERSION="13"
+DEFAULT_NPM_ADMIN_EMAIL="admin@lichtvalley.local"
 
 # ── Zustand ───────────────────────────────────────────────────────────────────
 CTID="${CTID:-}"
@@ -48,16 +65,16 @@ STORAGE="${STORAGE:-}"
 TEMPLATE_VOLID=""
 CT_IP=""
 NON_INTERACTIVE=0
+ASSUME_YES=0
+NO_PROXIES=0
 ACTION="install"
 CURRENT_STAGE="Initialisierung"
-# shellcheck disable=SC2034  # für Dokumentation/Erweiterbarkeit
-NPM_CERT_ID=1
-# shellcheck disable=SC2034  # für API-Referenz
-NPM_TOKEN=""
 
-# ── Admin-Credentials (fix, werden beim ersten Start in NPM gesetzt) ──────────
-ADMIN_EMAIL="admin@lichtvalley.local"
-ADMIN_PASSWORD="xgHyLQYeCsUXabw1BjeI"
+# ── Admin-Credentials (beim ersten Start in NPM gesetzt) ─────────────────────
+# Passwort wird bei Bedarf zufällig generiert und in der Zusammenfassung
+# sowie in $NPM_DIR/admin-credentials.txt (im CT) ausgegeben.
+ADMIN_EMAIL="${NPM_ADMIN_EMAIL:-$DEFAULT_NPM_ADMIN_EMAIL}"
+ADMIN_PASSWORD="${NPM_ADMIN_PASSWORD:-}"
 
 # ── Ausgabe ───────────────────────────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -94,13 +111,19 @@ ${APP_NAME}-Installer für Proxmox VE
   bash $0 [Optionen]
 
 Optionen:
-  --update           Vorhandene Installation aktualisieren (Container neu deployen)
+  --update           Vorhandene Installation aktualisieren (neues Image, fehlende
+                     Proxy-Hosts ergänzen)
+  --status           Status der Installation anzeigen
+  --uninstall        Container stoppen und löschen (mit --yes ohne Rückfrage)
+  --yes              Rückfragen automatisch mit Ja beantworten
+  --no-proxies       Keine Proxy-Hosts anlegen (nur NPM + Wildcard-Cert)
   --debug            Bash-Trace (set -x) für vollständige Fehlersuche
   --non-interactive  Keine Rückfragen, Defaults + Umgebungsvariablen verwenden
   -h, --help         Diese Hilfe
 
 Umgebungsvariablen: CTID CPU RAM DISK UNPRIV BRIDGE STATIC_IP GATEWAY
-                    STORAGE CT_PASSWORD
+                    STORAGE CT_PASSWORD NPM_ADMIN_EMAIL NPM_ADMIN_PASSWORD
+                    NPM_VERSION PROXY_SERVICES
 EOF
 }
 
@@ -108,6 +131,10 @@ EOF
 while (($#)); do
   case "$1" in
     --update)          ACTION="update" ;;
+    --status)          ACTION="status" ;;
+    --uninstall)       ACTION="uninstall" ;;
+    --yes|-y)          ASSUME_YES=1 ;;
+    --no-proxies)      NO_PROXIES=1 ;;
     --debug|-x)        set -x ;;
     --non-interactive) NON_INTERACTIVE=1 ;;
     -h|--help)         usage; exit 0 ;;
@@ -144,6 +171,9 @@ ask() {
 
 ask_yes_no() {
   local prompt=$1 default=${2:-n} answer=""
+  if ((ASSUME_YES)); then
+    return 0
+  fi
   if ((NON_INTERACTIVE)); then
     [[ "$default" == "y" ]]
     return
@@ -153,7 +183,7 @@ ask_yes_no() {
   [[ "$answer" =~ ^[jJyY]$ ]]
 }
 
-# ── Validierung ─────────────────────────────────────────────────────────────
+# ── Validierung / Suche ─────────────────────────────────────────────────────
 next_free_id() {
   local id
   id=$(pvesh get /cluster/nextid --output-format json 2>/dev/null | tr -d '"' || true)
@@ -176,6 +206,18 @@ validate_ctid() {
     return 1
   fi
   return 0
+}
+
+find_ctid_by_hostname() {
+  local id h
+  for id in $(pct list 2>/dev/null | awk 'NR>1{print $1}'); do
+    h=$(pct config "$id" 2>/dev/null | awk -F': ' '/^hostname:/{print $2; exit}' || true)
+    if [[ "$h" == "$APP_SLUG" ]]; then
+      printf '%s\n' "$id"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # ── Storage: Thin-Pools zuerst, aber nur mit Reserve ────────────────────────
@@ -237,7 +279,7 @@ select_storage() {
 select_template() {
   CURRENT_STAGE="Template"
   msg_info "Aktualisiere Template-Liste (pveam update)"
-  pveam update >/dev/null
+  pveam update >/dev/null 2>&1 || msg_warn "pveam update fehlgeschlagen – nutze vorhandene Template-Liste."
 
   local arch
   arch=$(dpkg --print-architecture 2>/dev/null || uname -m)
@@ -266,6 +308,39 @@ select_template() {
     exit 1
   }
   msg_ok "Template: ${TEMPLATE_VOLID}"
+}
+
+# ── NPM-Version ermitteln ───────────────────────────────────────────────────
+resolve_npm_version() {
+  if [[ -n "$NPM_VERSION" ]]; then
+    NPM_IMAGE="${NPM_IMAGE_REPO}:${NPM_VERSION}"
+    msg_info "NPM-Version (vorgegeben): ${NPM_VERSION}"
+    return 0
+  fi
+
+  local ver=""
+  if command -v jq >/dev/null 2>&1; then
+    # 1) Docker-Hub-Tags (neueste stabile numerische Version)
+    ver=$(curl -fsSL --max-time 15 \
+      "https://hub.docker.com/v2/repositories/${NPM_IMAGE_REPO}/tags?page_size=50&ordering=last_updated" 2>/dev/null \
+      | jq -r '.results[].name' 2>/dev/null \
+      | grep -E '^[0-9]+(\.[0-9]+)+$' | sort -V | tail -n1 || true)
+    # 2) Fallback: GitHub-Release
+    if [[ -z "$ver" ]]; then
+      ver=$(curl -fsSL --max-time 15 \
+        "https://api.github.com/repos/NginxProxyManager/nginx-proxy-manager/releases/latest" 2>/dev/null \
+        | jq -r '.tag_name // empty' 2>/dev/null | sed 's/^v//' || true)
+    fi
+  fi
+
+  if [[ "$ver" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    NPM_VERSION="$ver"
+  else
+    NPM_VERSION="$NPM_VERSION_FALLBACK"
+    msg_warn "NPM-Version nicht ermittelbar – Fallback ${NPM_VERSION}"
+  fi
+  NPM_IMAGE="${NPM_IMAGE_REPO}:${NPM_VERSION}"
+  msg_info "NPM-Version: ${NPM_VERSION}"
 }
 
 # ── Container ───────────────────────────────────────────────────────────────
@@ -326,6 +401,29 @@ wait_for_container() {
   msg_ok "Container-IP: ${CT_IP}"
 }
 
+# ── Compose-Datei schreiben ─────────────────────────────────────────────────
+write_compose_file() {
+  pct exec "$CTID" -- mkdir -p "$NPM_DIR"
+  cat <<COMPOSE_EOF | pct exec "$CTID" -- tee "$NPM_DIR/docker-compose.yml" >/dev/null
+services:
+  app:
+    image: ${NPM_IMAGE}
+    container_name: nginx-proxy-manager
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Berlin
+      INITIAL_ADMIN_EMAIL: \${INITIAL_ADMIN_EMAIL}
+      INITIAL_ADMIN_PASSWORD: \${INITIAL_ADMIN_PASSWORD}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "81:81"
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+COMPOSE_EOF
+}
+
 # ── Docker + NPM Installation ───────────────────────────────────────────────
 install_app() {
   CURRENT_STAGE="Docker + NPM Installation"
@@ -343,20 +441,29 @@ install_app() {
     systemctl enable --now docker
   '
 
-  # NPM Verzeichnis und Config - Dateien per pct push vom Host schreiben (sauberer als Heredoc-in-Heredoc)
+  resolve_npm_version
+
+  # NPM Verzeichnis und Config - Dateien per pct push vom Host schreiben
   msg_info "Erstelle NPM Docker-Compose und Selbstsigniertes Zertifikat"
-  
+
   # 1. Verzeichnisse anlegen
-  pct exec "$CTID" -- bash -c "mkdir -p '$NPM_DIR/data' '$NPM_DIR/letsencrypt'"
-  
-  # 2. .env schreiben
+  pct exec "$CTID" -- mkdir -p "$NPM_DIR/data" "$NPM_DIR/letsencrypt"
+
+  # 2. .env schreiben (INITIAL_ADMIN_* nur für den ersten Start)
   cat <<ENV_EOF | pct exec "$CTID" -- tee "$NPM_DIR/.env" >/dev/null
 INITIAL_ADMIN_EMAIL=$ADMIN_EMAIL
 INITIAL_ADMIN_PASSWORD=$ADMIN_PASSWORD
 ENV_EOF
   pct exec "$CTID" -- chmod 600 "$NPM_DIR/.env"
-  
-  # 3. openssl.cnf schreiben
+
+  # 3. Zugangsdaten-Notiz im CT (lesbar für root)
+  cat <<CREDS_EOF | pct exec "$CTID" -- tee "$NPM_DIR/admin-credentials.txt" >/dev/null
+NPM_ADMIN_EMAIL=$ADMIN_EMAIL
+NPM_ADMIN_PASSWORD=$ADMIN_PASSWORD
+CREDS_EOF
+  pct exec "$CTID" -- chmod 600 "$NPM_DIR/admin-credentials.txt"
+
+  # 4. openssl.cnf schreiben
   cat <<SSL_EOF | pct exec "$CTID" -- tee "$NPM_DIR/openssl.cnf" >/dev/null
 [req]
 distinguished_name = req_distinguished_name
@@ -371,63 +478,37 @@ basicConstraints = CA:FALSE
 keyUsage = digitalSignature, keyEncipherment
 extendedKeyUsage = serverAuth
 SSL_EOF
-  
-  # 4. Wildcard-Cert erzeugen
+
+  # 5. Wildcard-Cert erzeugen
   pct exec "$CTID" -- bash -c "
     cd '$NPM_DIR'
     openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
       -keyout wildcard.key -out wildcard.crt -config openssl.cnf >/dev/null 2>&1
     chmod 600 wildcard.key
   "
-  
-  # 5. docker-compose.yml schreiben
-  cat <<COMPOSE_EOF | pct exec "$CTID" -- tee "$NPM_DIR/docker-compose.yml" >/dev/null
-services:
-  app:
-    image: jc21/nginx-proxy-manager:2.17.1
-    container_name: nginx-proxy-manager
-    restart: unless-stopped
-    environment:
-      TZ: Europe/Berlin
-      INITIAL_ADMIN_EMAIL: \${INITIAL_ADMIN_EMAIL}
-      INITIAL_ADMIN_PASSWORD: \${INITIAL_ADMIN_PASSWORD}
-    ports:
-      - "80:80"
-      - "443:443"
-      - "81:81"
-    volumes:
-      - ./data:/data
-      - ./letsencrypt:/etc/letsencrypt
-COMPOSE_EOF
 
-  # 6. Login-Daten für die NPM-API (JSON, chmod 600)
+  # 6. docker-compose.yml schreiben
+  write_compose_file
+
+  # 7. Login-Daten für die NPM-API (JSON, chmod 600)
   cat <<LOGIN_EOF | pct exec "$CTID" -- tee "$NPM_DIR/login.json" >/dev/null
 {"identity":"$ADMIN_EMAIL","secret":"$ADMIN_PASSWORD"}
 LOGIN_EOF
   pct exec "$CTID" -- chmod 600 "$NPM_DIR/login.json"
 
-  # 7. Liste der zu proxenden Dienste (Name IP Port Schema)
-  cat <<SERVICES_EOF | pct exec "$CTID" -- tee "$NPM_DIR/services.txt" >/dev/null
-admidio 10.120.1.228 8080 http
-proxvpn 10.120.1.192 8090 http
-opentick 10.120.1.193 8080 http
-lifeos 10.120.1.216 8080 http
-bulletjournal 10.120.1.232 8000 http
-daily-planner 10.120.1.132 8080 http
-vereinsradar 10.120.1.26 8793 http
-stromnetz-live 10.120.1.64 8796 http
-hermes-life-os 10.120.1.163 8080 http
-alideals 10.120.1.187 8796 http
-sva-studio 10.120.1.169 443 https
-doco-cd 10.120.1.241 8080 http
-SERVICES_EOF
+  # 8. Liste der zu proxenden Dienste (Name IP Port Schema)
+  if ((NO_PROXIES)); then
+    pct exec "$CTID" -- bash -c ": > '$NPM_DIR/services.txt'"
+  else
+    printf '%s\n' "$PROXY_SERVICES" | pct exec "$CTID" -- tee "$NPM_DIR/services.txt" >/dev/null
+  fi
 
-  # 8. Container-seitiges Setup-Skript (wartet auf API, Login, Cert, Proxy-Hosts)
+  # 9. Container-seitiges Setup-Skript (wartet auf API, Login, Cert, Proxy-Hosts)
   cat <<'NPM_SETUP_EOF' | pct exec "$CTID" -- tee "$NPM_DIR/npm-setup.sh" >/dev/null
 #!/usr/bin/env bash
 set -Eeuo pipefail
-BASE="http://127.0.0.1:81"
-DIR="/opt/nginx-proxy-manager"
+BASE="${NPM_API_BASE:-http://127.0.0.1:81}"
+DIR="${NPM_SETUP_DIR:-/opt/nginx-proxy-manager}"
 CT_IP="${CT_IP:?CT_IP fehlt}"
 CERT_FILE="$DIR/wildcard.crt"
 KEY_FILE="$DIR/wildcard.key"
@@ -476,9 +557,10 @@ curl -sS --max-time 30 -X POST "$BASE/api/nginx/certificates/$CERT_ID/upload" \
   -F "certificate_key=@$KEY_FILE" >/dev/null
 echo "Zertifikat hochgeladen"
 
-# 4) Proxy-Hosts anlegen (idempotent)
+# 4) Proxy-Hosts anlegen (idempotent, leere Datei = keine)
 while read -r name ip port scheme; do
   [ -n "$name" ] || continue
+  [ -n "${scheme:-}" ] || scheme="http"
   DOM1="$name.home.arpa"
   DOM2="$name.$CT_IP.sslip.io"
   EXISTS=$(curl -sS --max-time 20 -H "Authorization: Bearer $TOKEN" \
@@ -516,7 +598,7 @@ NPM_SETUP_EOF
   # Start NPM und warte auf Backend
   msg_info "Starte NPM Container und warte auf Backend"
   pct exec "$CTID" -- bash -c "
-    cd ${NPM_DIR}
+    cd '${NPM_DIR}'
     docker compose up -d
     for i in {1..60}; do
       if curl -fsS --max-time 3 http://127.0.0.1:81/ >/dev/null 2>&1; then
@@ -537,6 +619,7 @@ setup_service() {
   msg_info "NPM läuft per Docker restart:unless-stopped – systemd-Unit nicht nötig"
 }
 
+# ── Verifikation ────────────────────────────────────────────────────────────
 verify() {
   CURRENT_STAGE="Verifikation"
   local ok=1
@@ -557,14 +640,30 @@ verify() {
     ok=0
   fi
 
-  # Test ein paar Proxy-Hosts (Host-Header)
-  for host in admidio lifeos daily-planner; do
+  # Konfigurierte Proxy-Hosts testen (aus services.txt im CT)
+  local svc_names first_name=""
+  svc_names=$(pct exec "$CTID" -- awk 'NF{print $1}' "$NPM_DIR/services.txt" 2>/dev/null | head -n 3 || true)
+  for host in $svc_names; do
     if curl -fsS --max-time 8 -H "Host: ${host}.home.arpa" "http://${CT_IP}/" >/dev/null 2>&1; then
       msg_ok "Proxy ${host}.home.arpa -> OK"
     else
       msg_warn "Proxy ${host}.home.arpa -> noch nicht erreichbar (DNS-Eintrag im Router nötig)"
     fi
+    [[ -z "$first_name" ]] && first_name="$host"
   done
+
+  # HTTPS mit SNI (--resolve) für den ersten Proxy-Host
+  if [[ -n "$first_name" ]]; then
+    local https_code
+    https_code=$(curl -skS --max-time 8 \
+      --resolve "${first_name}.home.arpa:443:${CT_IP}" \
+      -o /dev/null -w '%{http_code}' "https://${first_name}.home.arpa/" 2>/dev/null || true)
+    if [[ "$https_code" =~ ^[234][0-9][0-9]$ ]]; then
+      msg_ok "HTTPS ${first_name}.home.arpa -> ${https_code}"
+    else
+      msg_warn "HTTPS ${first_name}.home.arpa -> ${https_code:-000} (Cert/Proxy prüfen)"
+    fi
+  fi
 
   if ((!ok)); then
     msg_info "---- Diagnose ----"
@@ -575,11 +674,25 @@ verify() {
 }
 
 summary() {
+  # Zugangsdaten ggf. aus dem CT nachlesen (Update-Pfad)
+  if [[ -z "$ADMIN_PASSWORD" ]] && pct exec "$CTID" -- test -f "$NPM_DIR/admin-credentials.txt" 2>/dev/null; then
+    local creds
+    creds=$(pct exec "$CTID" -- cat "$NPM_DIR/admin-credentials.txt" 2>/dev/null || true)
+    ADMIN_EMAIL=$(printf '%s\n' "$creds" | sed -n 's/^NPM_ADMIN_EMAIL=//p' | head -n1)
+    ADMIN_PASSWORD=$(printf '%s\n' "$creds" | sed -n 's/^NPM_ADMIN_PASSWORD=//p' | head -n1)
+  fi
+  ADMIN_EMAIL=${ADMIN_EMAIL:-$DEFAULT_NPM_ADMIN_EMAIL}
+
   printf '\n'
   msg_ok "${APP_NAME} wurde erfolgreich installiert."
+  printf '  Version   : %s\n' "${NPM_VERSION:-unbekannt}"
   printf '  Admin-UI  : %shttp://%s:%s%s\n' "$GN" "$CT_IP" "$APP_PORT" "$CL"
   printf '  DNS-Name  : %shttp://nginx-proxy-manager.home.arpa:%s%s\n' "$GN" "$APP_PORT" "$CL"
-  printf '  Login     : %s / %s\n' "$ADMIN_EMAIL" "$ADMIN_PASSWORD"
+  if [[ -n "$ADMIN_PASSWORD" ]]; then
+    printf '  Login     : %s / %s\n' "$ADMIN_EMAIL" "$ADMIN_PASSWORD"
+  else
+    printf '  Login     : siehe %s/admin-credentials.txt im CT\n' "$NPM_DIR"
+  fi
   printf '  Hostname  : %s\n' "$APP_SLUG"
   printf '  CTID      : %s\n' "$CTID"
   local storage_info="${STORAGE:-}"
@@ -594,23 +707,75 @@ summary() {
     printf '  Root-PW   : %s (wird im Klartext angezeigt – danach ändern!)\n' "$CT_PASSWORD"
   fi
   printf '\n'
-  printf '%sWICHTIG:%s Im Router (10.120.1.1) lokale A-Records anlegen:\n' "$YW" "$CL"
-  printf '  admidio.home.arpa          -> %s\n' "$CT_IP"
-  printf '  proxvpn.home.arpa          -> %s\n' "$CT_IP"
-  printf '  opentick.home.arpa         -> %s\n' "$CT_IP"
-  printf '  lifeos.home.arpa           -> %s\n' "$CT_IP"
-  printf '  bulletjournal.home.arpa    -> %s\n' "$CT_IP"
-  printf '  daily-planner.home.arpa    -> %s\n' "$CT_IP"
-  printf '  vereinsradar.home.arpa     -> %s\n' "$CT_IP"
-  printf '  stromnetz-live.home.arpa   -> %s\n' "$CT_IP"
-  printf '  hermes-life-os.home.arpa   -> %s\n' "$CT_IP"
-  printf '  alideals.home.arpa         -> %s\n' "$CT_IP"
-  printf '  sva-studio.home.arpa       -> %s\n' "$CT_IP"
-  printf '  doco-cd.home.arpa          -> %s\n' "$CT_IP"
-  printf '  (nginx-proxy-manager.home.arpa zeigt per DHCP automatisch auf %s)\n' "$CT_IP"
-  printf '\n'
+
+  # Konfigurierte Proxy-Hosts aus dem CT (Fallback: PROXY_SERVICES)
+  local svc_list=""
+  svc_list=$(pct exec "$CTID" -- cat "$NPM_DIR/services.txt" 2>/dev/null || true)
+  [[ -n "$svc_list" ]] || svc_list="$PROXY_SERVICES"
+  if [[ -n "${svc_list//[[:space:]]/}" ]]; then
+    printf '%sWICHTIG:%s Im Router (10.120.1.1) lokale A-Records anlegen:\n' "$YW" "$CL"
+    while read -r name _ip _port _scheme; do
+      [[ -n "$name" ]] && printf '  %-27s -> %s\n' "${name}.home.arpa" "$CT_IP"
+    done <<< "$svc_list"
+    printf '  (nginx-proxy-manager.home.arpa zeigt per DHCP automatisch auf %s)\n' "$CT_IP"
+    printf '\n'
+  fi
   printf '  Update    : CTID=%s bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update\n' "$CTID"
+  printf '  Status    : bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --status\n'
   printf '  Konsole   : pct enter %s\n' "$CTID"
+}
+
+# ── Status ──────────────────────────────────────────────────────────────────
+status_script() {
+  CURRENT_STAGE="Status"
+  if [[ -z "$CTID" ]]; then
+    CTID=$(find_ctid_by_hostname || true)
+  fi
+  if [[ -z "$CTID" ]] || ! pct status "$CTID" &>/dev/null; then
+    msg_err "Keine ${APP_NAME}-Installation gefunden (kein CT mit Hostname ${APP_SLUG})."
+    exit 1
+  fi
+  local status
+  status=$(pct status "$CTID" 2>/dev/null | awk '{print $2}')
+  msg_info "CT ${CTID} (${APP_SLUG}): ${status}"
+
+  if [[ "$status" == "running" ]]; then
+    CT_IP=$(pct exec "$CTID" -- ip -4 -o addr show dev eth0 2>/dev/null \
+      | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+    [[ -n "$CT_IP" ]] && printf '  IP        : %s\n' "$CT_IP"
+
+    local img cont
+    img=$(pct exec "$CTID" -- docker inspect nginx-proxy-manager --format '{{.Config.Image}}' 2>/dev/null || true)
+    cont=$(pct exec "$CTID" -- docker ps --filter name=nginx-proxy-manager --format '{{.Status}}' 2>/dev/null || true)
+    printf '  Container : %s (%s)\n' "${cont:-nicht gefunden}" "${img:-unbekannt}"
+
+    if [[ -n "$CT_IP" ]]; then
+      local code
+      code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${CT_IP}:${APP_PORT}${HEALTH_PATH}" 2>/dev/null || true)
+      printf '  Admin-UI  : http://%s:%s -> HTTP %s\n' "$CT_IP" "$APP_PORT" "${code:-000}"
+    fi
+
+    local api_info
+    api_info=$(pct exec "$CTID" -- bash -c '
+      TOKEN=$(curl -sS --max-time 10 -X POST http://127.0.0.1:81/api/tokens \
+        -H "Content-Type: application/json" -d @/opt/nginx-proxy-manager/login.json 2>/dev/null \
+        | jq -r ".token // empty" 2>/dev/null || true)
+      if [ -n "$TOKEN" ]; then
+        PH=$(curl -sS --max-time 10 -H "Authorization: Bearer $TOKEN" \
+          http://127.0.0.1:81/api/nginx/proxy-hosts 2>/dev/null | jq length 2>/dev/null || echo "?")
+        CE=$(curl -sS --max-time 10 -H "Authorization: Bearer $TOKEN" \
+          http://127.0.0.1:81/api/nginx/certificates 2>/dev/null | jq length 2>/dev/null || echo "?")
+        echo "proxy_hosts=$PH certificates=$CE"
+      else
+        echo "api_login=failed"
+      fi
+    ' 2>/dev/null || true)
+    [[ -n "$api_info" ]] && printf '  NPM-API   : %s\n' "$api_info"
+
+    local onboot
+    onboot=$(pct config "$CTID" 2>/dev/null | awk -F': ' '/^onboot:/{print $2; exit}' || true)
+    printf '  onboot    : %s\n' "${onboot:-?}"
+  fi
 }
 
 # ── Update ──────────────────────────────────────────────────────────────────
@@ -623,23 +788,78 @@ update_script() {
   pct status "$CTID" | grep -q running || pct start "$CTID"
   wait_for_container
 
-  msg_info "Aktualisiere NPM Image und neu deployen"
+  resolve_npm_version
+  write_compose_file
+
+  msg_info "Ziehe Image ${NPM_IMAGE} und deploye neu"
   pct exec "$CTID" -- bash -c "
-    cd ${NPM_DIR}
+    cd '${NPM_DIR}'
     docker compose pull
     docker compose up -d
     # Cert und Proxy-Hosts bleiben in /data erhalten
   "
-  sleep 5
+
+  # Warte auf Admin-UI
+  local i code=""
+  for ((i = 1; i <= 60; i++)); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://${CT_IP}:${APP_PORT}${HEALTH_PATH}" 2>/dev/null || true)
+    [[ "$code" == "200" ]] && break
+    sleep 2
+  done
+
+  # Fehlende Proxy-Hosts/Cert ergänzen (idempotent; Login-Fehler nur Warnung)
+  if pct exec "$CTID" -- test -x "$NPM_DIR/npm-setup.sh" 2>/dev/null; then
+    pct exec "$CTID" -- env "CT_IP=${CT_IP}" bash "$NPM_DIR/npm-setup.sh" \
+      || msg_warn "npm-setup.sh fehlgeschlagen (Admin-Passwort geändert?)"
+  fi
+
   verify
   msg_ok "Update abgeschlossen."
+}
+
+# ── Uninstall ───────────────────────────────────────────────────────────────
+uninstall_script() {
+  CURRENT_STAGE="Deinstallation"
+  if [[ -z "$CTID" ]]; then
+    CTID=$(find_ctid_by_hostname || true)
+  fi
+  if [[ -z "$CTID" ]] || ! pct status "$CTID" &>/dev/null; then
+    msg_err "Keine ${APP_NAME}-Installation gefunden."
+    exit 1
+  fi
+  if ((!ASSUME_YES)); then
+    if ((NON_INTERACTIVE)); then
+      msg_err "Für --uninstall im nicht-interaktiven Modus bitte --yes angeben."
+      exit 1
+    fi
+    if ! ask_yes_no "Container ${CTID} (${APP_SLUG}) wirklich stoppen und löschen?" n; then
+      msg_info "Abgebrochen."
+      exit 0
+    fi
+  fi
+  pct stop "$CTID" 2>/dev/null || true
+  pct destroy "$CTID" --purge
+  msg_ok "Container ${CTID} gestoppt und gelöscht."
 }
 
 # ── Hauptablauf ─────────────────────────────────────────────────────────────
 main() {
   require_root
 
+  if [[ "$ACTION" == "status" ]]; then
+    status_script
+    exit 0
+  fi
+
+  if [[ "$ACTION" == "uninstall" ]]; then
+    uninstall_script
+    exit 0
+  fi
+
   if [[ "$ACTION" == "update" ]]; then
+    if [[ -z "$CTID" ]]; then
+      CTID=$(find_ctid_by_hostname || true)
+    fi
     if [[ -z "$CTID" ]]; then
       if ((NON_INTERACTIVE)); then
         msg_err "Für --update muss CTID gesetzt sein."
@@ -696,6 +916,16 @@ main() {
     [[ -n "$CT_PASSWORD" ]] || CT_PASSWORD=$(openssl rand -base64 12)
   fi
 
+  # Zufälliges NPM-Admin-Passwort, falls nicht per Env vorgegeben
+  if [[ -z "$ADMIN_PASSWORD" ]]; then
+    ADMIN_PASSWORD=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20)
+  fi
+
+  if ((NO_PROXIES)); then
+    PROXY_SERVICES=""
+    msg_info "--no-proxies: Es werden keine Proxy-Hosts angelegt."
+  fi
+
   select_storage
   select_template
   validate_ctid "$CTID" || exit 1
@@ -707,4 +937,6 @@ main() {
   summary
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

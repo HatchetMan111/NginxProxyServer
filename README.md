@@ -1,6 +1,8 @@
 # Nginx Proxy Manager – Proxmox VE LXC-Installer
 
-One-Click-Installer für **Nginx Proxy Manager (NPM)** als unprivilegierter LXC-Container auf Proxmox VE. Das Script erstellt den Container, installiert Docker CE + Compose, deployt NPM (`jc21/nginx-proxy-manager:2.17.1`), erzeugt ein selbstsigniertes Wildcard-Zertifikat für `*.home.arpa` + `*.<IP>.sslip.io` und legt automatisch Proxy-Hosts für alle laufenden LichtValley-Dienste an.
+One-Click-Installer für **Nginx Proxy Manager (NPM)** als unprivilegierter LXC-Container auf Proxmox VE. Das Script erstellt den Container, installiert Docker CE + Compose, deployt NPM (`jc21/nginx-proxy-manager`, neueste stabile Version mit Fallback), erzeugt ein selbstsigniertes Wildcard-Zertifikat für `*.home.arpa` + `*.<IP>.sslip.io` und legt automatisch Proxy-Hosts für alle laufenden LichtValley-Dienste an.
+
+> **Hinweis:** Es existiert ein Community-Script (`ct/nginxproxymanager.sh`), das NPM nativ per Node/OpenResty installiert (ohne Docker). Dieses Script hier nutzt den offiziellen Docker-Weg und richtet Wildcard-Cert + LichtValley-Proxy-Hosts automatisch ein.
 
 ---
 
@@ -13,17 +15,38 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProx
 ### Nicht-interaktiv (Automation)
 
 ```bash
-CTID=104 CPU=2 RAM=2048 DISK=8 \
+CTID=121 CPU=2 RAM=2048 DISK=8 \
 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --non-interactive
 ```
 
-### Update
+### Optionen
 
 ```bash
-bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update
+... nginx-proxy-manager.sh --update           # bestehende Installation aktualisieren (neues Image, fehlende Proxy-Hosts ergänzen)
+... nginx-proxy-manager.sh --status           # Status: CT, IP, Container, Admin-UI, Proxy-Hosts, onboot
+... nginx-proxy-manager.sh --uninstall --yes  # Container stoppen + löschen
+... nginx-proxy-manager.sh --no-proxies       # nur NPM + Wildcard-Cert, keine Proxy-Hosts
+... nginx-proxy-manager.sh --debug            # set -x
+... nginx-proxy-manager.sh --help
 ```
 
 > **Hinweis:** Die Optionen stehen **hinter** dem schließenden Anführungszeichen. Der Installer erkennt sie über das `$0`-Fallback auch im `bash -c`-Modus.
+
+### Umgebungsvariablen
+
+| Variable | Default | Beschreibung |
+|----------|---------|--------------|
+| `CTID` | nächste freie ab 100 | Container-ID |
+| `CPU` / `RAM` / `DISK` | `2` / `2048` / `8` | Ressourcen |
+| `UNPRIV` | `1` | unprivilegiert |
+| `BRIDGE` | `vmbr0` | Netzwerk-Bridge |
+| `STATIC_IP` / `GATEWAY` | leer (DHCP) | statische IP-Konfiguration |
+| `STORAGE` | automatisch | Ziel-Storage (Thin-Pool nur mit 25 % / min. 5 GB Reserve, sonst `dir`/`lvm`) |
+| `CT_PASSWORD` | automatisch | Root-Passwort des CT (wird in Zusammenfassung gezeigt) |
+| `NPM_ADMIN_EMAIL` | `admin@lichtvalley.local` | NPM-Admin-Login |
+| `NPM_ADMIN_PASSWORD` | **zufällig generiert** | NPM-Admin-Passwort (20 Zeichen) |
+| `NPM_VERSION` | neueste stabile (Docker Hub → GitHub → `2.17.1`) | Image-Tag |
+| `PROXY_SERVICES` | 12 LichtValley-Dienste | Zeilen: `Name IP Port Schema` |
 
 ---
 
@@ -34,16 +57,16 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProx
 | 1 | Prüft Root-Rechte & `pct` (Proxmox-Host) |
 | 2 | Ermittelt nächste freie CT-ID (ab 100, kollisionsfrei gegen CTs & VMs) |
 | 3 | Wählt Storage automatisch: Thin-Pool (`lvmthin`/`zfspool`/`btrfs`) nur mit 25 % / min. 5 GB Reserve; sonst `dir`/`lvm` |
-| 4 | Lädt Debian 13 Standard-Template via `pveam` (Architektur-aware) |
+| 4 | Lädt Debian 13 Standard-Template via `pveam` (Architektur-aware: `amd64`/`arm64`) |
 | 5 | Erstellt unprivilegierten LXC (`nesting=1,keyctl=1`, `onboot=1`, DHCP) |
 | 6 | Wartet auf Container-Start & IPv4-Adresse |
-| 7 | Installiert Docker CE + Compose Plugin im Container (offizielles Docker-Apt-Repo) |
-| 8 | Erstellt `/opt/nginx-proxy-manager` mit `docker-compose.yml`, `.env` (Admin-Credentials), selbstsigniertes Wildcard-Cert (`*.home.arpa`, `*.<CT-IP>.sslip.io`, IP) |
-| 9 | Startet NPM Container (`restart: unless-stopped`) und wartet auf Backend |
-| 10 | Loggt sich per NPM-API ein, lädt Wildcard-Cert hoch (Cert-ID 1) |
-| 11 | Legt **12 Proxy-Hosts** an (jeweils `<service>.home.arpa` + `<service>.<CT-IP>.sslip.io`) für laufende LichtValley-Dienste |
-| 12 | Verifiziert: NPM Container läuft, Admin-UI (Port 81) HTTP 200, Proxy-Hosts per Host-Header testbar |
-| 13 | Zeigt Zusammenfassung mit URL, Login, CT-ID, Ressourcen und **Router-DNS-Anleitung** |
+| 7 | Installiert Docker CE + Compose Plugin + `jq` im Container (offizielles Docker-Apt-Repo) |
+| 8 | Ermittelt neueste stabile NPM-Version (Docker-Hub-Tags → GitHub-Release → Fallback) |
+| 9 | Erstellt `/opt/nginx-proxy-manager` mit `docker-compose.yml`, `.env`, `admin-credentials.txt` (chmod 600), selbstsigniertem Wildcard-Cert (`*.home.arpa`, `*.<CT-IP>.sslip.io`, IP) |
+| 10 | Startet NPM (`restart: unless-stopped`), wartet auf Backend, loggt sich per API ein, lädt Wildcard-Cert hoch (Cert-ID 1) |
+| 11 | Legt **12 Proxy-Hosts** an (jeweils `<service>.home.arpa` + `<service>.<CT-IP>.sslip.io`) – idempotent, Wiederholung ergänzt nur fehlende |
+| 12 | Verifiziert: NPM Container läuft, Admin-UI (Port 81) HTTP 200, Proxy-Hosts per Host-Header, HTTPS mit SNI |
+| 13 | Zeigt Zusammenfassung mit URL, **generiertem Login**, CT-ID, Ressourcen, Router-DNS-Anleitung + Update-/Status-One-Liner |
 
 ---
 
@@ -57,16 +80,16 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProx
 
 ---
 
-## 🔐 Standard-Zugangsdaten
+## 🔐 Zugangsdaten
 
 | Feld | Wert |
 |------|------|
 | **Admin-UI** | `http://<CT-IP>:81` / `http://nginx-proxy-manager.home.arpa:81` |
-| **E-Mail** | `admin@lichtvalley.local` |
-| **Passwort** | `xgHyLQYeCsUXabw1BjeI` |
-| **Root-PW (CT)** | Wird generiert und in der Zusammenfassung angezeigt – **nachträglich ändern!** |
+| **E-Mail** | `admin@lichtvalley.local` (oder `NPM_ADMIN_EMAIL`) |
+| **Passwort** | **Beim Erstinstall zufällig generiert** – steht in der Installer-Zusammenfassung und in `/opt/nginx-proxy-manager/admin-credentials.txt` (chmod 600) im Container |
+| **Root-PW (CT)** | Wird automatisch generiert und in der Zusammenfassung angezeigt – **nachträglich ändern!** |
 
-> Die Credentials werden nur beim **ersten Start** via `INITIAL_ADMIN_*` in NPM gesetzt. Beim Update bleiben die existierenden Daten in `/data` erhalten.
+> Die Credentials werden nur beim **ersten Start** via `INITIAL_ADMIN_*` in NPM gesetzt. Beim Update bleiben die existierenden Daten in `/data` erhalten. Eigenes Passwort vorab setzen: `NPM_ADMIN_PASSWORD=...` (mind. 8 Zeichen).
 
 ---
 
@@ -88,6 +111,8 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProx
 | doco-cd | 10.120.1.241:8080 | HTTP | `doco-cd.home.arpa` |
 
 Zusätzlich jeweils `<name>.<CT-IP>.sslip.io` (funktioniert im LAN **nicht**, da DNS-Rebinding-Schutz → `0.0.0.17`; nur für Tests via `--resolve` nutzbar).
+
+Eigene Liste: `PROXY_SERVICES=$'mein-dienst 10.120.1.50 8080 http\nanderer 10.120.1.60 443 https'` oder `--no-proxies` für eine leere `services.txt` (kann später mit `PROXY_SERVICES=... --update` ergänzt werden).
 
 ---
 
@@ -112,7 +137,7 @@ doco-cd.home.arpa          -> <NPM-CT-IP>
 
 `nginx-proxy-manager.home.arpa` wird per DHCP vom Proxmox-Host bereits automatisch registriert.
 
-**Zusatz-Empfehlung:** DHCP-Reservierung für die NPM-CT-MAC (z. B. `BC:24:11:6D:A8:46`) auf die gleiche IP, damit die IP stabil bleibt.
+**Zusatz-Empfehlung:** DHCP-Reservierung für die NPM-CT-MAC auf die gleiche IP, damit die IP stabil bleibt.
 
 ### FritzBox (Beispiel)
 
@@ -128,21 +153,40 @@ doco-cd.home.arpa          -> <NPM-CT-IP>
 
 ```bash
 # Über GitHub-Raw (empfohlen – identisch mit Installer-One-Liner)
-CTID=104 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update
+CTID=121 bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/NginxProxyServer/main/install/nginx-proxy-manager.sh)" -- --update
 
 # Oder lokal, wenn das Script bereits auf dem Host liegt:
-CTID=104 bash /pfad/zu/nginx-proxy-manager.sh --update
+CTID=121 bash /pfad/zu/nginx-proxy-manager.sh --update
 ```
 
-- Zieht neues `jc21/nginx-proxy-manager:2.17.1` Image (`docker compose pull`)
-- Deployt neu (`docker compose up -d`)
+- Ermittelt die neueste stabile NPM-Version (bzw. nutzt `NPM_VERSION=…`) und schreibt die Compose-Datei neu
+- Zieht neues Image (`docker compose pull`) und deployt neu (`docker compose up -d`)
 - **Daten bleiben erhalten** (`/data`, `/letsencrypt` sind Bind-Mounts)
-- Certs & Proxy-Hosts müssen **nicht** neu angelegt werden
-- **Nicht-interaktiv (`--non-interactive`) benötigt `CTID=…`** – interaktiv wird die Container-ID abgefragt.
+- Certs & Proxy-Hosts müssen **nicht** neu angelegt werden; fehlende Hosts werden idempotent ergänzt
+- **Nicht-interaktiv (`--non-interactive`) benötigt `CTID=…`** – interaktiv wird die Container-ID abgefragt (bzw. per Hostname gesucht)
 
 ---
 
-## 🧪 Verifikation (Live-Test auf ProxSmartHome)
+## 🧪 Verifikation
+
+### Harness (Mock-Tests, ohne Proxmox)
+
+```bash
+bash harness/run.sh
+```
+
+Mockt `pct`, `pvesm`, `pveam`, `dpkg` und die NPM-API (Python-Server). Prüft u. a.:
+
+- `bash -n` + `shellcheck -S warning`
+- CLI: `--help`, unbekannte Option, Source-Guard
+- Versionsermittlung: Docker Hub → GitHub → Fallback
+- Storage-Wahl: Thin-Pool mit Reserve / zu voll → `dir` / Fehler
+- Template-Auswahl `amd64` & `arm64`, `find_ctid_by_hostname`
+- Default-Services (12) + Format
+- `npm-setup.sh`: Erstlauf (Cert + 3 Hosts inkl. HTTPS/`proxy_redirect`), Zweitlauf idempotent (`EXISTS`), leere `services.txt`
+- **39 Tests, 0 fehlgeschlagen**
+
+### Live-Test auf ProxSmartHome
 
 Getestet am **22.12.2026** auf **ProxSmartHome** (`10.120.1.11`, PVE 9.1.1, Kernel 6.17.2-2-pve) über den **veröffentlichten GitHub-One-Liner** (Raw-URL, Commit `1b21147`):
 
@@ -160,19 +204,24 @@ Getestet am **22.12.2026** auf **ProxSmartHome** (`10.120.1.11`, PVE 9.1.1, Kern
 | Wildcard-Cert angelegt + hochgeladen (Cert-ID 1) | ✅ (`/data/custom_ssl/npm-1/{fullchain,privkey}.pem`) |
 | 12 Proxy-Hosts angelegt | ✅ 12/12 `CREATED` |
 | Proxy per HTTP + Host-Header testbar | ✅ (`admidio` 303, `lifeos` 302, `daily-planner` 200) |
-| HTTPS mit SNI (`--resolve`) + Wildcard-Cert | ✅ (`* .home.arpa`, `*.10.120.1.51.sslip.io`, IP) |
+| HTTPS mit SNI (`--resolve`) + Wildcard-Cert | ✅ (`*.home.arpa`, `*.10.120.1.51.sslip.io`, IP) |
 | **Reboot-Test** (`pct reboot 104`) | ✅ IP gleich (`10.120.1.51`), UI 200, Proxies 302/200/303 |
 | **Update-Test** (`--update --non-interactive`, `CTID=104`) | ✅ Exit 0, Daten + Proxies erhalten, UI grün |
 
 **Letzter Test:** 22.12.2026, CT 104 @ `10.120.1.51` (DHCP – IP kann sich bei Neuinstallation ändern; `nginx-proxy-manager.home.arpa` folgt per DHCP-DNS automatisch).
+
+> Ergebnis des erneuten Audit-/Live-Tests (neue Version, zufälliges Admin-Passwort, `--status`, Update) wird nach dem Lauf hier ergänzt.
 
 ---
 
 ## 🧰 Debugging & Konsole
 
 ```bash
+# Status (CT, IP, Container, Admin-UI, NPM-API, onboot)
+bash nginx-proxy-manager.sh --status
+
 # In den Container
-pct enter 104
+pct enter <CTID>
 
 # NPM Logs
 docker logs nginx-proxy-manager -f
@@ -193,6 +242,7 @@ CT_IP=$(hostname -I | awk '{print $1}') /opt/nginx-proxy-manager/npm-setup.sh
 | `.sslip.io` löst auf `0.0.0.17` | DNS-Rebinding-Schutz im Router (FritzBox) | Nur `.home.arpa` nutzen + lokale A-Records im Router |
 | NPM-UI nicht per `https://<IP>` erreichbar | Selbstsigniertes Cert → Browser-Warnung | `http://<IP>:81` nutzen oder Cert im Browser vertrauen |
 | Admidio-Login-Redirect geht an `10.120.1.228` vorbei | `$g_root_path` in Admidio config auf alte IP | `$g_root_path = 'http://admidio.home.arpa';` setzen (Installer macht das **nicht** automatisch – manuell in CT 100) |
+| Passwort unbekannt | Beim Erstinstall generiert | In der Installer-Zusammenfassung oder `/opt/nginx-proxy-manager/admin-credentials.txt` im CT |
 | PWA / „Zum Home-Bildschirm“ fehlt | `http://<CT-IP>:81` ist kein Secure Context | Über HTTPS-Reverse-Proxy (Caddy/nginx + interne CA) oder SSH-Tunnel `ssh -L 8181:<CT-IP>:81 root@10.120.1.11` auf `localhost:8181` testen |
 | Router unterstützt keine lokalen A-Records für `home.arpa` | FritzBox Standard-DNS | Pi-hole / AdGuard Home / dnsmasq auf separatem Gerät als LAN-DNS nutzen |
 
@@ -201,15 +251,16 @@ CT_IP=$(hostname -I | awk '{print $1}') /opt/nginx-proxy-manager/npm-setup.sh
 ## 🗑️ Deinstallation
 
 ```bash
-pct stop 104 && pct destroy 104 --purge
-# Optional: Storage prüfen (pvesm status)
+bash nginx-proxy-manager.sh --uninstall --yes
+# Oder manuell:
+pct stop <CTID> && pct destroy <CTID> --purge
 ```
 
 ---
 
 ## 📄 Lizenz
 
-MIT – basiert auf Nginx Proxy Manager (MIT) und Community-Scripts-Konventionen.
+MIT – siehe [LICENSE](LICENSE). Basiert auf Nginx Proxy Manager (MIT) und Community-Scripts-Konventionen.
 
 ---
 
@@ -217,5 +268,5 @@ MIT – basiert auf Nginx Proxy Manager (MIT) und Community-Scripts-Konventionen
 
 - NPM Repo: https://github.com/NginxProxyManager/nginx-proxy-manager
 - Docker Hub Image: https://hub.docker.com/r/jc21/nginx-proxy-manager
-- Community-Scripts: https://community-scripts.org
+- Community-Scripts: https://community-scripts.org (dort `ct/nginxproxymanager.sh` – native Node/OpenResty-Variante ohne LichtValley-Vorkonfiguration)
 - Proxmox VE Doku: https://pve.proxmox.com/pve-docs/
