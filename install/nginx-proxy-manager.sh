@@ -595,18 +595,34 @@ done < "$SERVICES_FILE"
 NPM_SETUP_EOF
   pct exec "$CTID" -- chmod 700 "$NPM_DIR/npm-setup.sh"
 
-  # Start NPM und warte auf Backend
+  # Start NPM und warte auf Backend (Pull/Start mit Retry gegen transiente Registry-Fehler)
   msg_info "Starte NPM Container und warte auf Backend"
   pct exec "$CTID" -- bash -c "
     cd '${NPM_DIR}'
-    docker compose up -d
+    ok=0
+    for attempt in 1 2 3; do
+      if docker compose pull && docker compose up -d; then ok=1; break; fi
+      echo \"Docker Pull/Start fehlgeschlagen (Versuch \$attempt/3) – Retry in 5s\"
+      sleep 5
+    done
+    if [ \"\$ok\" != \"1\" ]; then
+      echo 'FEHLER: NPM-Image konnte nicht geladen/gestartet werden'
+      exit 1
+    fi
+    ready=0
     for i in {1..60}; do
       if curl -fsS --max-time 3 http://127.0.0.1:81/ >/dev/null 2>&1; then
         echo 'NPM UI erreichbar'
+        ready=1
         break
       fi
       sleep 2
     done
+    if [ \"\$ready\" != \"1\" ]; then
+      echo 'FEHLER: NPM UI nach 120s nicht erreichbar'
+      docker logs nginx-proxy-manager --tail 20 || true
+      exit 1
+    fi
   "
 
   # Wildcard-Cert in NPM hochladen und Proxy-Hosts anlegen
@@ -794,8 +810,16 @@ update_script() {
   msg_info "Ziehe Image ${NPM_IMAGE} und deploye neu"
   pct exec "$CTID" -- bash -c "
     cd '${NPM_DIR}'
-    docker compose pull
-    docker compose up -d
+    ok=0
+    for attempt in 1 2 3; do
+      if docker compose pull && docker compose up -d; then ok=1; break; fi
+      echo \"Docker Pull/Update fehlgeschlagen (Versuch \$attempt/3) – Retry in 5s\"
+      sleep 5
+    done
+    if [ \"\$ok\" != \"1\" ]; then
+      echo 'FEHLER: NPM-Update fehlgeschlagen'
+      exit 1
+    fi
     # Cert und Proxy-Hosts bleiben in /data erhalten
   "
 
